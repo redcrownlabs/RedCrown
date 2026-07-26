@@ -11,6 +11,13 @@ import {
 
 const DEFAULT_TRACKER_LIST_URL =
   "https://raw.githubusercontent.com/ngosang/trackerslist/refs/heads/master/trackers_all.txt";
+const QUALITY_PREFERENCES = [
+  { value: "auto", label: "Auto" },
+  { value: "2160p", label: "2160p" },
+  { value: "1080p", label: "1080p" },
+  { value: "720p", label: "720p" },
+  { value: "480p", label: "480p" },
+] as const;
 
 export function SettingsView({
   initial,
@@ -250,6 +257,35 @@ export function SettingsView({
             <span>Hide watched movies</span>
           </label>
         </div>
+      </section>
+      <section className="settings-section" aria-labelledby="playback-heading">
+        <div className="settings-intro">
+          <div>
+            <h2 id="playback-heading">Playback</h2>
+            <p>
+              Choose the quality RedCrown should prefer. A title always falls back to
+              the best quality it actually provides.
+            </p>
+          </div>
+        </div>
+        <fieldset className="setting-choice">
+          <legend>Preferred quality</legend>
+          <div className="segmented-buttons">
+            {QUALITY_PREFERENCES.map((quality) => (
+              <button
+                key={quality.value}
+                type="button"
+                aria-pressed={draft.preferred_quality === quality.value}
+                onClick={() => setDraft((current) => ({
+                  ...current,
+                  preferred_quality: quality.value,
+                }))}
+              >
+                {quality.label}
+              </button>
+            ))}
+          </div>
+        </fieldset>
       </section>
       <section className="settings-section">
         <div className="settings-intro"><div><h2>Temporary stream cache</h2><p>Reusable only for a short period. Active playback is never evicted.</p></div></div>

@@ -5,6 +5,7 @@ import type {
   LibrarySummary,
   MediaEpisode,
   MediaItem,
+  PreferredQuality,
   TorrentOption,
 } from "../../shared/contract.generated";
 import { formatBytes } from "../playback/playback-model";
@@ -17,12 +18,21 @@ import { Icon } from "../../shared/ui/Icon";
 import { PosterImage } from "../../shared/ui/PosterImage";
 import { kindLabel } from "../catalog/catalog-utils";
 import { actionItemFromMedia, type MediaContextRequest } from "../library/media-actions";
+import {
+  availableQualities,
+  qualityKey,
+  resolveQuality,
+  selectInitialEpisode,
+  torrentsForQuality,
+} from "./details-model";
 
 export function DetailsView({
   item,
   busy,
   initialEpisode,
+  initialSource,
   library,
+  preferredQuality,
   onBack,
   onLibraryChanged,
   onWatch,
@@ -31,10 +41,12 @@ export function DetailsView({
   item: MediaItem;
   busy: boolean;
   initialEpisode?: LibraryEpisode;
+  initialSource?: TorrentOption;
   library?: LibrarySummary;
+  preferredQuality: PreferredQuality;
   onBack: () => void;
   onLibraryChanged: (library: LibrarySummary) => void;
-  onWatch: (source: TorrentOption) => void;
+  onWatch: (source: TorrentOption, episode?: LibraryEpisode) => void;
   onContext: (request: MediaContextRequest) => void;
 }) {
   const movieSources = sortTorrents(item.torrents);
@@ -45,8 +57,13 @@ export function DetailsView({
   const [episodeError, setEpisodeError] = useState<string>();
   const [selectedSeason, setSelectedSeason] = useState<number>();
   const [selectedEpisodeKey, setSelectedEpisodeKey] = useState<string>();
+  const restoredMovieSource = matchingTorrent(movieSources, initialSource);
+  const initialMovieSource = selectTorrent(movieSources, preferredQuality, initialSource);
+  const [selectedQuality, setSelectedQuality] = useState(
+    restoredMovieSource ? qualityKey(restoredMovieSource.quality) : undefined,
+  );
   const [selectedSource, setSelectedSource] = useState(
-    movieSources[0] ? torrentKey(movieSources[0]) : undefined,
+    initialMovieSource ? torrentKey(initialMovieSource) : undefined,
   );
   const [savingWatched, setSavingWatched] = useState(false);
   const [watchedError, setWatchedError] = useState<string>();
@@ -61,16 +78,18 @@ export function DetailsView({
         if (!active) return;
         setEpisodes(result);
         const requested = initialSeason != null && initialEpisodeNumber != null
-          ? result.find((episode) =>
-              episode.season === initialSeason
-              && episode.episode === initialEpisodeNumber)
+          ? { season: initialSeason, episode: initialEpisodeNumber }
           : undefined;
-        const first = requested
-          ?? result.find((episode) => episode.torrents.length > 0)
-          ?? result[0];
+        const first = selectInitialEpisode(result, requested);
         setSelectedSeason(first?.season);
         setSelectedEpisodeKey(first ? episodeKey(first) : undefined);
-        const firstSource = first ? sortTorrents(first.torrents)[0] : undefined;
+        const firstSource = first
+          ? selectTorrent(sortTorrents(first.torrents), preferredQuality, initialSource)
+          : undefined;
+        const restoredSource = first
+          ? matchingTorrent(first.torrents, initialSource)
+          : undefined;
+        setSelectedQuality(restoredSource ? qualityKey(restoredSource.quality) : undefined);
         setSelectedSource(firstSource ? torrentKey(firstSource) : undefined);
         setEpisodeStatus("ready");
       })
@@ -82,7 +101,7 @@ export function DetailsView({
     return () => {
       active = false;
     };
-  }, [initialEpisodeNumber, initialSeason, item.id, item.kind]);
+  }, [initialEpisodeNumber, initialSeason, initialSource, item.id, item.kind, preferredQuality]);
 
   const seasons = [...new Set(episodes.map((episode) => episode.season))];
   const seasonEpisodes = episodes.filter((episode) => episode.season === selectedSeason);
@@ -90,7 +109,12 @@ export function DetailsView({
   const sources = item.kind === "movie"
     ? movieSources
     : sortTorrents(selectedEpisode?.torrents ?? []);
-  const selectedTorrent = sources.find((source) => torrentKey(source) === selectedSource);
+  const qualities = availableQualities(sources);
+  const activeQuality = resolveQuality(qualities, preferredQuality, selectedQuality);
+  const visibleSources = torrentsForQuality(sources, activeQuality);
+  const selectedTorrent = visibleSources.find(
+    (source) => torrentKey(source) === selectedSource,
+  ) ?? visibleSources[0];
   const watched = item.kind === "movie"
     ? movieIsWatched(item, library?.watched_movies ?? [])
     : selectedEpisode != null && episodeIsWatched(
@@ -101,7 +125,8 @@ export function DetailsView({
 
   function selectEpisode(episode: MediaEpisode) {
     setSelectedEpisodeKey(episodeKey(episode));
-    const firstSource = sortTorrents(episode.torrents)[0];
+    const episodeSources = sortTorrents(episode.torrents);
+    const firstSource = selectTorrent(episodeSources, preferredQuality, undefined, selectedQuality);
     setSelectedSource(firstSource ? torrentKey(firstSource) : undefined);
   }
 
@@ -221,6 +246,8 @@ export function DetailsView({
                     <button
                       key={episodeKey(episode)}
                       className={episodeKey(episode) === selectedEpisodeKey ? "active" : ""}
+                      aria-pressed={episodeKey(episode) === selectedEpisodeKey}
+                      aria-current={episodeKey(episode) === selectedEpisodeKey ? "true" : undefined}
                       onClick={() => selectEpisode(episode)}
                     >
                       <strong>{episode.episode}</strong>
@@ -245,7 +272,12 @@ export function DetailsView({
             <button
               className="primary-button"
               disabled={!selectedTorrent || busy}
-              onClick={() => selectedTorrent && onWatch(selectedTorrent)}
+              onClick={() => selectedTorrent && onWatch(
+                selectedTorrent,
+                selectedEpisode
+                  ? { season: selectedEpisode.season, episode: selectedEpisode.episode }
+                  : undefined,
+              )}
             >
               <Icon name="play" />
               {busy ? "Preparing…" : "Watch now"}
@@ -273,13 +305,29 @@ export function DetailsView({
           )}
           {sources.length > 0 && (
             <fieldset className="torrent-picker">
-              <legend>Choose quality</legend>
+              <legend>Choose source</legend>
+              <div className="quality-filter" role="group" aria-label="Filter sources by quality">
+                {qualities.map((quality) => (
+                  <button
+                    key={quality.key}
+                    type="button"
+                    aria-pressed={quality.key === activeQuality}
+                    onClick={() => {
+                      setSelectedQuality(quality.key);
+                      setSelectedSource(undefined);
+                    }}
+                  >
+                    {quality.label}
+                  </button>
+                ))}
+              </div>
               <div className="torrent-options">
-                {sources.map((source) => (
+                {visibleSources.map((source) => (
                   <TorrentSourceChoice
                     key={torrentKey(source)}
                     source={source}
-                    selected={selectedSource === torrentKey(source)}
+                    selected={selectedTorrent != null
+                      && torrentKey(selectedTorrent) === torrentKey(source)}
                     onSelect={() => setSelectedSource(torrentKey(source))}
                   />
                 ))}
@@ -342,6 +390,28 @@ function sortTorrents(torrents: TorrentOption[]) {
   return [...torrents].sort(
     (left, right) => (right.seeders ?? 0) - (left.seeders ?? 0),
   );
+}
+
+function selectTorrent(
+  torrents: TorrentOption[],
+  preferred: PreferredQuality,
+  requested?: TorrentOption,
+  requestedQuality?: string,
+) {
+  const exact = matchingTorrent(torrents, requested);
+  if (exact) return exact;
+  const quality = resolveQuality(
+    availableQualities(torrents),
+    preferred,
+    requestedQuality,
+  );
+  return torrentsForQuality(torrents, quality)[0];
+}
+
+function matchingTorrent(torrents: TorrentOption[], requested?: TorrentOption) {
+  return requested
+    ? torrents.find((torrent) => torrentKey(torrent) === torrentKey(requested))
+    : undefined;
 }
 
 function torrentKey(torrent: TorrentOption) {

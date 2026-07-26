@@ -127,7 +127,11 @@ impl EndpointChain {
         }
     }
 
-    async fn get_json(&self, relative: &str) -> Result<serde_json::Value, CatalogError> {
+    async fn get_parsed<T>(
+        &self,
+        relative: &str,
+        parse: impl Fn(serde_json::Value) -> Result<T, CatalogError>,
+    ) -> Result<T, CatalogError> {
         let endpoints = self.enabled_endpoints_in_order().await;
         if endpoints.is_empty() {
             return Err(CatalogError::new("source has no enabled API endpoints"));
@@ -139,8 +143,9 @@ impl EndpointChain {
                 .url
                 .join(relative)
                 .map_err(|error| CatalogError::new(format!("invalid catalog path: {error}")))?;
-            match self.fetch_json(&url).await {
-                Ok(value) => {
+            let result = self.fetch_json(&url).await.and_then(&parse);
+            match result {
+                Ok(parsed) => {
                     self.remember_healthy(endpoint.id).await;
                     event!(
                         name: "catalog.endpoint.request.success",
@@ -149,7 +154,7 @@ impl EndpointChain {
                         endpoint.host = endpoint.url.host_str().unwrap_or("<unknown>"),
                         "catalog request succeeded"
                     );
-                    return Ok(value);
+                    return Ok(parsed);
                 }
                 Err(error) => {
                     failures.push(format!(
@@ -273,8 +278,18 @@ impl ButterCatalog {
 impl CatalogProvider for ButterCatalog {
     async fn browse(&self, query: &CatalogQuery) -> Result<CatalogPage, CatalogError> {
         let path = build_browse_path(query)?;
-        let value = self.endpoints.get_json(&path).await?;
-        let items = normalize_catalog(value, query.kind)?;
+        let items = self
+            .endpoints
+            .get_parsed(&path, |value| {
+                let items = normalize_catalog(value, query.kind)?;
+                if query.page == 1 && items.is_empty() {
+                    return Err(CatalogError::new(
+                        "catalog endpoint returned no discovery rows",
+                    ));
+                }
+                Ok(items)
+            })
+            .await?;
         let has_more = items.len() == CATALOG_PAGE_SIZE;
         Ok(CatalogPage {
             items,
@@ -285,8 +300,17 @@ impl CatalogProvider for ButterCatalog {
 
     async fn episodes(&self, media_id: &str) -> Result<Vec<MediaEpisode>, CatalogError> {
         let path = build_episodes_path(media_id)?;
-        let value = self.endpoints.get_json(&path).await?;
-        normalize_episodes(value)
+        self.endpoints
+            .get_parsed(&path, |value| {
+                let episodes = normalize_episodes(value)?;
+                if episodes.is_empty() {
+                    return Err(CatalogError::new(
+                        "catalog endpoint returned no playable episodes",
+                    ));
+                }
+                Ok(episodes)
+            })
+            .await
     }
 }
 
@@ -749,15 +773,39 @@ impl std::error::Error for CatalogError {}
 
 #[cfg(test)]
 mod tests {
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::get;
     use redcrown_core::{
         CatalogQuery, CatalogSort, MediaKind, SourceConfig, SourceEndpoint, SourceId,
     };
+    use tokio::net::TcpListener;
     use url::Url;
 
     use super::{
         ButterCatalog, CatalogProvider, build_browse_path, build_episodes_path, normalize_catalog,
         normalize_episodes, normalize_torrent,
     };
+
+    async fn endpoint_with_show(payload: serde_json::Value) -> SourceEndpoint {
+        let app = Router::new().route(
+            "/show/{id}",
+            get(move || {
+                let payload = payload.clone();
+                async move { Json(payload) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test endpoint should bind");
+        let address = listener.local_addr().expect("test endpoint address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test endpoint should serve");
+        });
+        SourceEndpoint::parse(format!("http://{address}/")).expect("test endpoint")
+    }
 
     #[tokio::test]
     async fn empty_endpoint_chain_fails_without_hanging() {
@@ -779,6 +827,43 @@ mod tests {
             .await
             .expect_err("request should fail");
         assert!(error.to_string().contains("all catalog endpoints failed"));
+    }
+
+    #[tokio::test]
+    async fn empty_successful_show_response_continues_to_next_endpoint() {
+        let empty = endpoint_with_show(serde_json::json!({
+            "id": "tt9813792",
+            "title": "",
+            "episodes": []
+        }))
+        .await;
+        let fallback = endpoint_with_show(serde_json::json!({
+            "id": "tt9813792",
+            "title": "FROM",
+            "episodes": [{
+                "season": 1,
+                "episode": 1,
+                "title": "Long Day's Journey Into Night",
+                "torrents": {
+                    "1080p": {
+                        "url": "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                }
+            }]
+        }))
+        .await;
+        let provider = ButterCatalog::new(SourceConfig {
+            id: SourceId::new("test"),
+            name: "Test".to_owned(),
+            enabled: true,
+            endpoints: vec![empty, fallback],
+        })
+        .expect("provider");
+
+        let episodes = provider.episodes("tt9813792").await.expect("episodes");
+
+        assert_eq!(episodes.len(), 1);
+        assert_eq!((episodes[0].season, episodes[0].episode), (1, 1));
     }
 
     #[test]

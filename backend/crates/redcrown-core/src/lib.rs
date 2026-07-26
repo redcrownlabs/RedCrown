@@ -322,6 +322,9 @@ pub struct AppSettings {
     /// Whether watched movies are omitted from discovery surfaces.
     #[serde(default = "default_hide_watched_movies")]
     pub hide_watched_movies: bool,
+    /// Preferred playback quality when that quality is available.
+    #[serde(default)]
+    pub preferred_quality: PreferredQuality,
 }
 
 impl AppSettings {
@@ -340,6 +343,7 @@ impl AppSettings {
             tracker_list: TrackerListConfig::default(),
             theme: ThemePreference::System,
             hide_watched_movies: true,
+            preferred_quality: PreferredQuality::Auto,
         }
     }
 
@@ -381,6 +385,27 @@ pub enum ThemePreference {
     Light,
     /// Use the dark theme.
     Dark,
+}
+
+/// Selects a preferred resolution without requiring every title to provide it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferredQuality {
+    /// Select the highest resolution currently available.
+    #[default]
+    Auto,
+    /// Prefer Ultra HD sources.
+    #[serde(rename = "2160p")]
+    P2160,
+    /// Prefer Full HD sources.
+    #[serde(rename = "1080p")]
+    P1080,
+    /// Prefer HD sources.
+    #[serde(rename = "720p")]
+    P720,
+    /// Prefer standard-definition sources.
+    #[serde(rename = "480p")]
+    P480,
 }
 
 /// Describes a catalog media item.
@@ -633,7 +658,9 @@ impl std::error::Error for ConfigurationError {}
 mod tests {
     use std::path::PathBuf;
 
-    use super::{AppSettings, SourceEndpoint, StreamCachePolicy, TrackerListSource};
+    use super::{
+        AppSettings, PreferredQuality, SourceEndpoint, StreamCachePolicy, TrackerListSource,
+    };
 
     #[test]
     fn endpoint_rejects_credentials() {
@@ -681,5 +708,16 @@ mod tests {
         assert!(settings.tracker_list.enabled);
         assert!(settings.tracker_list.validate().is_ok());
         assert!(settings.hide_watched_movies);
+        assert_eq!(settings.preferred_quality, PreferredQuality::Auto);
+    }
+
+    #[test]
+    fn preferred_quality_uses_the_renderer_contract_value() {
+        let mut settings = AppSettings::initial();
+        settings.preferred_quality = PreferredQuality::P1080;
+
+        let value = serde_json::to_value(settings).expect("settings serialization");
+
+        assert_eq!(value["preferred_quality"], "1080p");
     }
 }

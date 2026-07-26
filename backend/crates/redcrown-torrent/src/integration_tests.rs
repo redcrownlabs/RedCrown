@@ -29,6 +29,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 const TEST_FILE_BYTES: usize = 1024 * 1024;
 const TEST_PIECE_BYTES: u32 = 64 * 1024;
 const EXTERNAL_MAGNET_TIMEOUT: Duration = Duration::from_secs(180);
+const TEST_SUPPLEMENTAL_TRACKER: &str = "http://127.0.0.1:1/announce";
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run through scripts/test-magnet.ps1 with an explicit public magnet"]
@@ -386,7 +387,10 @@ async fn downloads_prebuffers_and_serves_from_a_local_seed() -> Result<(), Box<d
     let torrent_bytes = listed.torrent_bytes.clone();
     let info_hash = listed.info_hash.as_string();
 
-    let ticket = engine.start_resolved_playback(listed, None).await?;
+    let trackers = [TEST_SUPPLEMENTAL_TRACKER.to_owned()];
+    let ticket = engine
+        .start_resolved_playback_with_trackers(listed, None, &trackers)
+        .await?;
     timeout(TEST_TIMEOUT, engine.prebuffer(&ticket)).await??;
     let response = reqwest::get(&ticket.stream_url).await?;
     assert!(response.status().is_success());
@@ -415,6 +419,7 @@ async fn downloads_prebuffers_and_serves_from_a_local_seed() -> Result<(), Box<d
     assert!(diagnostics.pieces.downloaded_this_session > 0);
     assert!(diagnostics.downloaded_this_session_bytes > 0);
     assert_eq!(diagnostics.peers.seeders, None);
+    assert_eq!(diagnostics.trackers, [TEST_SUPPLEMENTAL_TRACKER.to_owned()]);
 
     engine.cancel_preparation(preparation_id).await?;
 

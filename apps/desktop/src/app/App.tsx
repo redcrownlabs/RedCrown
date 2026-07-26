@@ -43,6 +43,7 @@ export function App() {
   const [catalogSession, setCatalogSession] = useState(() => createCatalogSession("movie"));
   const [detailsReturnView, setDetailsReturnView] = useState<View>("home");
   const [detailsEpisode, setDetailsEpisode] = useState<LibraryEpisode>();
+  const [detailsSource, setDetailsSource] = useState<TorrentOption>();
   const [selected, setSelected] = useState<MediaItem>();
   const [playback, setPlayback] = useState<PlaybackStatus>();
   const [library, setLibrary] = useState<LibrarySummary>();
@@ -206,6 +207,7 @@ export function App() {
     }
     setSelected(item);
     setDetailsEpisode(episode);
+    setDetailsSource(undefined);
     setDetailsReturnView(from);
     navigate("details");
   }
@@ -404,10 +406,16 @@ export function App() {
             item={selected}
             busy={busy}
             initialEpisode={detailsEpisode}
+            initialSource={detailsSource}
             library={library}
+            preferredQuality={bootstrap.settings.preferred_quality}
             onBack={returnFromDetails}
             onLibraryChanged={setLibrary}
-            onWatch={(source) => void watch(source)}
+            onWatch={(source, episode) => {
+              setDetailsEpisode(episode);
+              setDetailsSource(source);
+              void watch(source);
+            }}
             onContext={setMediaContext}
           />
         )}

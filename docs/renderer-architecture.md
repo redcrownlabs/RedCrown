@@ -53,6 +53,25 @@ above the titlebar stacking level and declare `-webkit-app-region: no-drag` on
 the actual button. Button children do not receive pointer events; the complete
 visual hitbox belongs to the native button element.
 
+The normal application header follows the same hitbox rule: its full background
+is draggable and only actual interactive controls opt out. Navigation and action
+containers remain draggable between their buttons. Marking a whole container as
+`no-drag` creates invisible dead zones and must be avoided.
+
+## Playback selection state
+
+The selected episode and torrent source form one playback context owned by
+`App`. Entering playback snapshots both values, and returning to details restores
+that exact context. The details feature remains responsible for deriving the
+visible selection and falls back only when a previously selected episode or
+source is no longer returned by the catalog.
+
+Quality preference never manufactures availability. Settings store a preferred
+resolution, while details derives its quality controls exclusively from the
+current movie or episode sources. A missing preference falls back to the best
+present resolution. This keeps the durable preference useful without implying
+that every title offers every quality.
+
 ## Catalog drill-down state
 
 Opening a title is a temporary drill-down from the catalog, not a new catalog

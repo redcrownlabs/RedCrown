@@ -803,14 +803,32 @@ impl TorrentEngine {
         source: impl AsRef<str>,
         file_path: Option<&str>,
     ) -> Result<PlaybackTicket, TorrentError> {
-        let listed = self.resolve_metadata(source.as_ref()).await?;
-        self.start_resolved_playback(listed, file_path).await
+        let source = source.as_ref();
+        let supplemental_trackers = self.tracker_list.trackers_for(source).await;
+        let listed = self.resolve_metadata(source).await?;
+        self.start_resolved_playback_with_trackers(
+            listed,
+            file_path,
+            supplemental_trackers.as_ref(),
+        )
+        .await
     }
 
+    #[cfg(test)]
     async fn start_resolved_playback(
         &self,
         listed: ListOnlyResponse,
         file_path: Option<&str>,
+    ) -> Result<PlaybackTicket, TorrentError> {
+        self.start_resolved_playback_with_trackers(listed, file_path, &[])
+            .await
+    }
+
+    async fn start_resolved_playback_with_trackers(
+        &self,
+        listed: ListOnlyResponse,
+        file_path: Option<&str>,
+        trackers: &[String],
     ) -> Result<PlaybackTicket, TorrentError> {
         let files = torrent_files(&listed);
         let selected = select_media_file(&files, file_path)?.clone();
@@ -821,7 +839,7 @@ impl TorrentEngine {
             .await
             .map_err(|error| TorrentError::new(error.user_message()))?;
         let torrent_id = match self
-            .add_selected_torrent(listed, &selected, &cache_key)
+            .add_selected_torrent(listed, &selected, &cache_key, trackers)
             .await
         {
             Ok(torrent_id) => torrent_id,
@@ -1019,7 +1037,9 @@ impl TorrentEngine {
         listed: ListOnlyResponse,
         selected: &TorrentFile,
         cache_key: &CacheKey,
+        trackers: &[String],
     ) -> Result<usize, TorrentError> {
+        let trackers = (!trackers.is_empty()).then(|| trackers.to_vec());
         let response = self
             .api
             .session()
@@ -1030,6 +1050,7 @@ impl TorrentEngine {
                     overwrite: true,
                     initial_peers: Some(listed.seen_peers),
                     sub_folder: Some(cache_key.as_str().to_owned()),
+                    trackers,
                     ..AddTorrentOptions::default()
                 }),
             )

@@ -51,6 +51,7 @@ describe("source settings", () => {
       },
       theme: "system" as const,
       hide_watched_movies: true,
+      preferred_quality: "auto" as const,
     };
 
     expect(hasConfiguredCatalog(settings)).toBe(false);

@@ -10,6 +10,7 @@ export type CatalogSort =
   | "title"
   | "rating";
 export type ThemePreference = "system" | "light" | "dark";
+export type PreferredQuality = "auto" | "2160p" | "1080p" | "720p" | "480p";
 
 export interface SourceEndpoint {
   id: string;
@@ -46,6 +47,7 @@ export interface AppSettings {
   tracker_list: TrackerListConfig;
   theme: ThemePreference;
   hide_watched_movies: boolean;
+  preferred_quality: PreferredQuality;
 }
 
 export interface TorrentOption {
