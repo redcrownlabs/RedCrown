@@ -6,15 +6,15 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $toolsRoot = Join-Path $root '.redcrown\tools'
-$toolId = 'ffmpeg-n8.1.2-22-g94138f6973-win64-lgpl-shared-8.1'
+$toolId = 'ffmpeg-N-126168-gb16b5f2a01-win64-lgpl-shared'
 $toolRoot = Join-Path $toolsRoot $toolId
 $binRoot = Join-Path $toolRoot 'bin'
 $ffmpeg = Join-Path $binRoot 'ffmpeg.exe'
 $ffprobe = Join-Path $binRoot 'ffprobe.exe'
 $archiveName = "$toolId.zip"
 $archive = Join-Path $toolsRoot $archiveName
-$archiveUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-17-13-22/$archiveName"
-$expectedSha256 = 'fcbf0f5c58fec3e516e35ba26d81bc6cbaea09dde76bffd151fa93c0316b0b50'
+$archiveUrl = "https://github.com/redcrownlabs/RedCrown/releases/download/ffmpeg-N-126168-gb16b5f2a01/$archiveName"
+$expectedSha256 = 'ed07727cb878b4f161bf9605dbf080a837dd26cdc463ca2223e0792372331480'
 
 if (-not ((Test-Path -LiteralPath $ffmpeg -PathType Leaf) -and (Test-Path -LiteralPath $ffprobe -PathType Leaf))) {
     New-Item -ItemType Directory -Path $toolsRoot -Force | Out-Null

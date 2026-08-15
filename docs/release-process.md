@@ -17,6 +17,23 @@ stages only the required FFmpeg executables and shared libraries from the pinned
 checksum-verified archive, preserves RedCrown and FFmpeg license notices, and
 then creates one NSIS installer and one ZIP artifact. It verifies the unpacked
 application contains every required runtime before writing `SHA256SUMS.txt`.
+
+The exact LGPL shared FFmpeg archive is mirrored in a project-controlled,
+non-latest GitHub toolchain release after its SHA-256 digest is checked against
+the named BtbN upstream autobuild manifest. BtbN daily releases are
+retention-limited, so depending on their original asset URL makes an otherwise
+immutable application tag stop building later. The mirror preserves the
+reviewed bytes and upstream provenance; the packaging script still rejects any
+archive that does not match the committed digest.
+
+The pinned FFmpeg revision is part of playback correctness, not merely a build
+tool. For releases that enable the Vulkan HDR bridge, it must contain FFmpeg's
+cross-queue encode synchronization fix (`2a072b4961` or an equivalent
+backport). The focused media test remains the repeatable compatibility gate;
+before changing the pinned runtime, the cached 2160p HDR qualification described
+in `playback-preparation.md` must additionally run beyond ten minutes and its
+complete output must decode without errors.
+
 Normal artifact compression is intentional: maximum LZMA compression spends
 more than 30 CPU-minutes recompressing the FFmpeg DLLs on Windows and makes the
 release job operationally fragile without changing application contents.

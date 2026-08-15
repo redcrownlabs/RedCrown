@@ -12,13 +12,29 @@ user's machine.
 
 ## Pinned toolchain
 
-Development uses the BtbN FFmpeg 8.1 shared LGPL build identified by
-`ffmpeg-n8.1.2-22-g94138f6973-win64-lgpl-shared-8.1`, from the immutable GitHub
-release `autobuild-2026-07-17-13-22`. `scripts/ensure-ffmpeg.ps1` downloads the
-archive and verifies SHA-256
-`fcbf0f5c58fec3e516e35ba26d81bc6cbaea09dde76bffd151fa93c0316b0b50`
-before extraction. A checksum mismatch is fatal; mutable or unverified media
+Development uses the BtbN FFmpeg master shared LGPL build identified by
+`ffmpeg-N-126168-gb16b5f2a01-win64-lgpl-shared`, from the immutable upstream
+release `autobuild-2026-08-15-13-02`. `scripts/ensure-ffmpeg.ps1` downloads the
+project-controlled mirror and verifies SHA-256
+`ed07727cb878b4f161bf9605dbf080a837dd26cdc463ca2223e0792372331480`
+before extraction. That digest matches BtbN's named upstream checksum
+manifest. A checksum mismatch is fatal; mutable or unverified media
 executables must never run.
+
+This exact build contains FFmpeg commit `2a072b4961`, which corrects Vulkan
+encode synchronization when filtered source frames cross GPU queues. The
+requirement is intentional: RedCrown's HDR path uses libplacebo on a Vulkan
+filter queue followed by Vulkan Video H.264 encoding. Builds before that fix
+can produce intermittent corrupt output even though the resulting H.264
+bitstream remains structurally decodable. A release must not replace this
+toolchain with an older stable-branch build unless it contains an equivalent
+backport and passes the long-duration HDR qualification.
+
+Using a pinned master build instead of the older 8.1 stable branch is an
+explicit tradeoff: at the time of this release, the stable branch does not
+contain the required synchronization fix. Exact revision and checksum pinning,
+the existing focused media integration test, and the long-duration HDR
+qualification bound that risk until the fix is available in a stable release.
 
 Downloaded tools live under the ignored `.redcrown/tools` development folder.
 A packaged build must place the complete shared-build directory in its
@@ -41,9 +57,10 @@ titles, dispositions, and duration. The renderer never infers tracks from a
 filename. FFmpeg receives only indexes that were returned by that manifest.
 Audio selected by the user is converted to AAC while compatible H.264 video is
 stream-copied, avoiding needless video quality loss and CPU cost. HEVC is
-decoded and converted to H.264 by the packaged CPU OpenH264 encoder so playback
-does not depend on optional Windows codecs or GPU drivers. PQ and HLG sources
-are tone-mapped to BT.709 SDR by the packaged zscale and tonemap filters before
-encoding. Subtitle tracks are converted to WebVTT for Chromium's native
-text-track interface. Both playback and subtitle inputs are rate-limited so
-track handling does not eagerly consume the complete torrent.
+decoded and converted to H.264 by the packaged media bridge so playback does
+not depend on optional Windows codecs. PQ and HLG sources use the
+capability-qualified libplacebo and Vulkan Video path when available, with the
+deterministic CPU OpenH264 tone-map path retained as fallback. Subtitle tracks
+are converted to WebVTT for Chromium's native text-track interface. Both
+playback and subtitle inputs are rate-limited so track handling does not
+eagerly consume the complete torrent.

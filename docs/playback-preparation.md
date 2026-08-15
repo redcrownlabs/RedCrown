@@ -72,7 +72,8 @@ Chromium HEVC support is not dependable across the supported Windows
 installations. Audio is converted to AAC at 192 kbit/s.
 
 At engine startup RedCrown qualifies the complete Vulkan libplacebo HDR-to-SDR
-filter and NVIDIA NVENC output path with a generated two-frame HDR sample. The
+filter and Vulkan Video H.264 output path with a generated two-frame HDR
+sample. The
 accelerated path is selected only when the process completes successfully; a
 missing device, driver, filter, or encoder retains the deterministic CPU
 OpenH264 path. This is a capability check rather than vendor-name detection, so
@@ -91,10 +92,18 @@ efficiency and a 2–40 Mbit/s safety range. Resolution-based targets from 5 to
 8-bit 4:2:0 H.264 High profile for Chromium compatibility and a bounded GOP for
 responsive fragmented playback. PQ and HLG HDR transfers are normalized and
 emitted as BT.709 SDR instead of being truncated into incorrect 8-bit color.
-Qualified hardware uses libplacebo's Vulkan color pipeline and NVENC; the
-fallback uses FFmpeg's deterministic Mobius filter and OpenH264. The source
-file and torrent cache remain untouched; only the temporary loopback
+Qualified hardware uses libplacebo's Vulkan color pipeline and `h264_vulkan`;
+the fallback uses FFmpeg's deterministic Mobius filter and OpenH264. The
+source file and torrent cache remain untouched; only the temporary loopback
 presentation stream is converted.
+
+The short startup probe establishes local capability, not long-duration driver
+correctness. Release packaging therefore also pins an FFmpeg build containing
+the cross-queue Vulkan synchronization fix documented in
+`ffmpeg-distribution.md`. A manually qualified 2160p HDR sample must run beyond
+ten minutes and decode completely before that build is promoted. This avoids a
+multi-minute startup self-test while preserving the production invariant that
+the filter and encoder may safely use different Vulkan queues.
 
 Embedded subtitle selection starts a separate, rate-limited WebVTT conversion
 at the same presentation time. Chromium receives it through a native `<track>`
