@@ -4,7 +4,7 @@ import type { BootstrapState, CatalogPage, CatalogQuery, LibraryEpisode, Library
 import {
   continueWatchingCandidates,
   movieIsWatched,
-  nextUnwatchedEpisode,
+  nextEpisodeAfterFrontier,
   regularEpisodeSnapshot,
   visibleHomeItems,
 } from "../features/home/home-model";
@@ -24,6 +24,7 @@ import { invoke, messageOf } from "../shared/ipc";
 import { Icon } from "../shared/ui/Icon";
 import { WindowControls } from "../shared/ui/WindowControls";
 import { ContextActionPopover, type ContextAction } from "../shared/ui/ContextActionPopover";
+import { StartupIntro } from "./StartupIntro";
 
 type View = "home" | "catalog" | "library" | "settings" | "details" | "player" | "diagnostics";
 
@@ -49,6 +50,8 @@ export function App() {
   const [library, setLibrary] = useState<LibrarySummary>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(true);
+  const [startupLeaving, setStartupLeaving] = useState(false);
+  const [startupDone, setStartupDone] = useState(false);
   const [mediaContext, setMediaContext] = useState<MediaContextRequest>();
   const mainSurfaceRef = useRef<HTMLElement>(null);
   const pendingScrollTopRef = useRef<number | undefined>(undefined);
@@ -61,11 +64,6 @@ export function App() {
       items: visibleHomeItems(section.items, watchedMovies, hideWatchedMovies),
     }))
     .filter((section) => section.items.length > 0);
-  const visibleFeatured = visibleHomeItems(
-    bootstrap?.featured ?? [],
-    watchedMovies,
-    hideWatchedMovies,
-  );
 
   const refreshHome = useCallback(async () => {
     const results = await Promise.allSettled(
@@ -113,7 +111,7 @@ export function App() {
           "catalog.episodes",
           { media_id: item.id },
         );
-        const episode = nextUnwatchedEpisode(episodes, history);
+        const episode = nextEpisodeAfterFrontier(episodes, history);
         return episode ? { item, episode } : undefined;
       } catch {
         return undefined;
@@ -151,9 +149,11 @@ export function App() {
         if (!hasConfiguredCatalog(state.settings)) {
           setView("settings");
           setError(undefined);
+          setStartupLeaving(true);
           return;
         }
         await refreshHome();
+        setStartupLeaving(true);
       })
       .catch((reason: unknown) => {
         if (active) setError(messageOf(reason));
@@ -328,19 +328,12 @@ export function App() {
     }
   }
 
-  if (!bootstrap) {
-    return (
-      <div className="startup-shell">
-        <header className="startup-titlebar">
-          <div className="startup-brand" aria-hidden="true" />
-          <WindowControls />
-        </header>
-        <main className="center-state">
-          <img className="brand-mark" src="/redcrown-mark.svg" alt="RedCrown" />
-          <p>{error ?? "Starting RedCrown…"}</p>
-        </main>
-      </div>
-    );
+  if (!bootstrap || !startupDone) {
+    return <StartupIntro
+      error={error}
+      leaving={startupLeaving}
+      onExited={() => setStartupDone(true)}
+    />;
   }
 
   return (
@@ -382,7 +375,6 @@ export function App() {
         {view === "home" && (
           <HomeView
             sections={visibleHomeSections}
-            fallback={visibleFeatured}
             busy={busy}
             onOpen={(item, episode) => openDetails(item, "home", episode)}
             onBrowse={openCatalog}

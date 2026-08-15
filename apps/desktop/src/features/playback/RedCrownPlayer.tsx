@@ -2,12 +2,14 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { CSSProperties, MouseEvent } from "react";
 
 import type { MediaItem, MediaTrack, PlaybackStatus } from "../../shared/contract.generated";
+import { cachedImageUrl } from "../../shared/image-cache";
 import { formatBytes, formatDownloadSpeed } from "./playback-model";
 import {
   clampedSeekTime,
   formatPlaybackTime,
   mediaPercent,
   playbackStreamUrl,
+  projectAvailabilityRanges,
   subtitleStreamUrl,
   trackDisplayDetail,
   trackDisplayLabel,
@@ -234,6 +236,10 @@ export function RedCrownPlayer({
 
   const positionPercent = mediaPercent(currentTime, duration);
   const bufferedPercent = mediaPercent(bufferedUntil, duration);
+  const downloadedRanges = projectAvailabilityRanges(
+    status.available_ranges,
+    status.total_bytes,
+  );
   const effectiveVolume = muted ? 0 : volume;
   const playbackSource = ticket
     ? playbackStreamUrl(ticket.playback_url, selectedAudio, streamStart)
@@ -261,7 +267,7 @@ export function RedCrownPlayer({
         <video
           ref={videoRef}
           src={playbackSource}
-          poster={item.backdrop_url}
+          poster={cachedImageUrl(item.backdrop_url)}
           autoPlay
           playsInline
           width="1920"
@@ -363,6 +369,21 @@ export function RedCrownPlayer({
         <div className="player-controls" onFocus={revealControls}>
           <label className="player-timeline">
             <span className="visually-hidden">Playback position</span>
+            <span
+              className="player-download-map"
+              title="Verified torrent data projected onto playback time"
+              aria-hidden="true"
+            >
+              {downloadedRanges.map((range) => (
+                <i
+                  key={`${range.startPercent}:${range.widthPercent}`}
+                  style={{
+                    left: `${range.startPercent}%`,
+                    width: `${range.widthPercent}%`,
+                  }}
+                />
+              ))}
+            </span>
             <input
               type="range"
               min={0}

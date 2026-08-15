@@ -44,6 +44,7 @@ export function continueWatchingCandidates(
       .map((item) => [canonicalMediaId(item.external_id), item]),
   );
   return watchedSeries.flatMap((history) => {
+    if (history.continue_watching_at_ms == null) return [];
     if (hiddenIds.has(canonicalMediaId(history.external_id))) return [];
     const item = catalogById.get(canonicalMediaId(history.external_id))
       ?? mediaFromHistory(history, libraryById.get(canonicalMediaId(history.external_id)));
@@ -51,20 +52,20 @@ export function continueWatchingCandidates(
   });
 }
 
-/** Selects the first watchable regular episode not explicitly marked watched. */
-export function nextUnwatchedEpisode(
+/** Selects the first watchable regular episode after the latest watched point. */
+export function nextEpisodeAfterFrontier(
   episodes: MediaEpisode[],
   history: WatchedSeries,
 ): MediaEpisode | undefined {
-  const watched = new Set(
-    history.episodes.map((episode) => `${episode.season}:${episode.episode}`),
-  );
   return [...episodes]
     .filter((episode) =>
       episode.season > 0
       && episode.episode > 0
       && episode.torrents.length > 0
-      && !watched.has(`${episode.season}:${episode.episode}`))
+      && (
+        episode.season > history.latest_season
+        || (episode.season === history.latest_season && episode.episode > history.latest_episode)
+      ))
     .sort(compareEpisodes)[0];
 }
 

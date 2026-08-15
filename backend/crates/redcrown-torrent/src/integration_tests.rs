@@ -21,8 +21,8 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::{
-    HdrTransfer, MediaTools, PlaybackPreparation, PlaybackStage, PreparationSnapshot,
-    TorrentEngine, VideoBridge,
+    AvailableByteRange, HdrTransfer, MediaTools, PlaybackPreparation, PlaybackStage,
+    PlaybackStatus, PreparationSnapshot, TorrentEngine, VideoBridge,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -30,6 +30,16 @@ const TEST_FILE_BYTES: usize = 1024 * 1024;
 const TEST_PIECE_BYTES: u32 = 64 * 1024;
 const EXTERNAL_MAGNET_TIMEOUT: Duration = Duration::from_secs(180);
 const TEST_SUPPLEMENTAL_TRACKER: &str = "http://127.0.0.1:1/announce";
+
+fn assert_complete_availability(status: &PlaybackStatus, expected_bytes: u64) {
+    assert_eq!(
+        status.available_ranges,
+        [AvailableByteRange {
+            start: 0,
+            end: expected_bytes,
+        }]
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run through scripts/test-magnet.ps1 with an explicit public magnet"]
@@ -315,6 +325,48 @@ async fn listed_from_local_seed(
     Ok((seed_session, listed))
 }
 
+async fn verify_cached_restart(client_root: &Path, info_hash: &str) -> Result<(), Box<dyn Error>> {
+    let engine = TorrentEngine::start_with_peer_listener(
+        client_root.to_path_buf(),
+        StreamCachePolicy::standard(),
+        TrackerListConfig::default(),
+        MediaTools::unavailable_for_transfer_test(),
+        "127.0.0.1:0".parse()?,
+    )
+    .await?;
+    let magnet = format!("magnet:?xt=urn:btih:{info_hash}");
+    let listed = timeout(Duration::from_secs(1), engine.resolve_metadata(&magnet)).await??;
+    let resumed = engine.start_resolved_playback(listed, None).await?;
+    let resumed_handle = engine
+        .api
+        .mgr_handle(TorrentIdOrHash::Id(resumed.torrent_id))?;
+    timeout(TEST_TIMEOUT, resumed_handle.wait_until_initialized()).await??;
+    timeout(TEST_TIMEOUT, engine.prebuffer(&resumed)).await??;
+
+    let preparation_id = Uuid::new_v4();
+    *engine.preparation.lock().await = Some(Arc::new(PlaybackPreparation {
+        id: preparation_id,
+        source: magnet,
+        snapshot: RwLock::new(PreparationSnapshot {
+            stage: PlaybackStage::Ready,
+            ticket: Some(resumed),
+            error: None,
+        }),
+        task: Mutex::new(None),
+    }));
+    let diagnostics = engine.diagnostics(preparation_id).await?;
+    assert_eq!(
+        diagnostics.pieces.available,
+        u64::from(diagnostics.pieces.total)
+    );
+    assert_eq!(diagnostics.pieces.downloaded_this_session, 0);
+    assert_eq!(diagnostics.downloaded_this_session_bytes, 0);
+
+    engine.cancel_preparation(preparation_id).await?;
+    engine.shutdown().await?;
+    Ok(())
+}
+
 async fn probe_file(tools: &MediaTools, path: &Path) -> Result<String, Box<dyn Error>> {
     let output = Command::new(&tools.ffprobe)
         .args([
@@ -384,7 +436,6 @@ async fn downloads_prebuffers_and_serves_from_a_local_seed() -> Result<(), Box<d
     )
     .await?;
     let (seed_session, listed) = listed_from_local_seed(&engine, seed_root.path()).await?;
-    let torrent_bytes = listed.torrent_bytes.clone();
     let info_hash = listed.info_hash.as_string();
 
     let trackers = [TEST_SUPPLEMENTAL_TRACKER.to_owned()];
@@ -409,6 +460,7 @@ async fn downloads_prebuffers_and_serves_from_a_local_seed() -> Result<(), Box<d
     }));
     let diagnostics = engine.diagnostics(preparation_id).await?;
     assert_eq!(diagnostics.playback.downloaded_bytes, expected.len() as u64);
+    assert_complete_availability(&diagnostics.playback, expected.len() as u64);
     assert_eq!(diagnostics.engine_state.as_deref(), Some("live"));
     assert_eq!(
         diagnostics.magnet_link.as_deref(),
@@ -428,51 +480,10 @@ async fn downloads_prebuffers_and_serves_from_a_local_seed() -> Result<(), Box<d
         .join(&info_hash)
         .join(".rqbit-have-pieces");
     assert!(fastresume.is_file());
-    let listed = match engine
-        .api
-        .session()
-        .add_torrent(
-            AddTorrent::from_bytes(torrent_bytes),
-            Some(AddTorrentOptions {
-                list_only: true,
-                ..AddTorrentOptions::default()
-            }),
-        )
-        .await?
-    {
-        AddTorrentResponse::ListOnly(listed) => listed,
-        AddTorrentResponse::Added(_, _) | AddTorrentResponse::AlreadyManaged(_, _) => {
-            return Err("cached torrent metadata unexpectedly started a transfer".into());
-        }
-    };
-    let resumed = engine.start_resolved_playback(listed, None).await?;
-    let resumed_handle = engine
-        .api
-        .mgr_handle(TorrentIdOrHash::Id(resumed.torrent_id))?;
-    timeout(TEST_TIMEOUT, resumed_handle.wait_until_initialized()).await??;
-    timeout(TEST_TIMEOUT, engine.prebuffer(&resumed)).await??;
-    let resumed_preparation_id = Uuid::new_v4();
-    *engine.preparation.lock().await = Some(Arc::new(PlaybackPreparation {
-        id: resumed_preparation_id,
-        source: "cached-test-torrent".to_owned(),
-        snapshot: RwLock::new(PreparationSnapshot {
-            stage: PlaybackStage::Ready,
-            ticket: Some(resumed.clone()),
-            error: None,
-        }),
-        task: Mutex::new(None),
-    }));
-    let resumed_diagnostics = engine.diagnostics(resumed_preparation_id).await?;
-    assert_eq!(
-        resumed_diagnostics.pieces.available,
-        u64::from(resumed_diagnostics.pieces.total)
-    );
-    assert_eq!(resumed_diagnostics.pieces.downloaded_this_session, 0);
-    assert_eq!(resumed_diagnostics.downloaded_this_session_bytes, 0);
-
-    engine.cancel_preparation(resumed_preparation_id).await?;
     engine.shutdown().await?;
     seed_session.cancellation_token().cancel();
+    drop(engine);
+    verify_cached_restart(client_root.path(), &info_hash).await?;
     Ok(())
 }
 

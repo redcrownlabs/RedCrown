@@ -32,11 +32,26 @@ as `WSAECONNRESET`/10054 or `WSAENETRESET`/10052 on a later receive. Stale DHT
 and uTP nodes are normal, so these responses must not terminate a shared receive
 loop.
 
+An oversized or malformed UDP datagram can similarly surface as
+`WSAEMSGSIZE`/10040. Winsock has already discarded that packet; RedCrown drops
+the packet and continues the same receive operation. Treating it as a fatal
+socket error would let one invalid public packet disable DHT discovery for the
+remainder of the process.
+
 The vendored dual-stack socket crate applies `SIO_UDP_CONNRESET = FALSE` and
 `SIO_UDP_NETRESET = FALSE` to every Windows UDP socket before binding it.
 Failure to apply either control fails socket initialization. Continuing without
 them would create an engine that appears healthy and then silently loses
 discovery or piece transfer after ordinary network input.
+
+DHT persistence retains the routing table and node identity, but not a
+mandatory UDP port. Windows may assign a previously used dynamic port to an
+excluded range later, particularly when Hyper-V or Docker networking changes.
+Rebinding that stale port would make DHT initialization fail and disable the
+complete torrent engine. RedCrown therefore explicitly requests an
+OS-assigned DHT port on every process start while still loading the persisted
+routing state. The executable-scoped firewall permission remains applicable
+when the numeric port changes.
 
 ## Metadata scheduling
 
@@ -76,9 +91,26 @@ visible but cannot permanently stop subsequent refreshes.
 Verified-piece bitfields live inside the same info-hash directory as cached
 media. Reopening a cache entry uses rqbit's sampled fast-resume validation
 instead of hashing the complete selected file. Torrent membership remains
-session-only, and deleting or expiring an entry removes its media and bitfield
-together. A failed validation clears the bitfield and falls back to a complete
-hash check, preserving BitTorrent integrity.
+session-only; RedCrown does not restore or seed every cached torrent when the
+application starts.
+
+Resolved v1 torrent metadata is cache state, not durable library state. It is
+stored in the same info-hash directory as the media and bitfield, and is loaded
+only when the user selects that magnet again. This avoids making a restart
+depend on finding a metadata-capable peer when verified media is already
+local. Cached metadata is accepted only after rqbit parses it and its computed
+info hash matches the requested magnet. Invalid, mismatched, oversized, or
+unreadable candidates are ignored in favor of ordinary network discovery.
+
+Metadata writes use two replaceable slots. A staged file is flushed and synced
+before one slot rotates, leaving the other candidate available across an
+interrupted write. Reads are bounded to 64 MiB: rqbit limits the BEP 9 info
+dictionary to 32 MiB, and the additional allowance covers the torrent wrapper
+and tracker declarations. A cache-write failure does not break current-session
+playback, but is logged because the next process may need network discovery.
+Deleting or expiring an entry removes its media, bitfield, and metadata
+together. A failed fast-resume validation clears the bitfield and falls back to
+a complete hash check, preserving BitTorrent integrity.
 
 ## Playback timeline invariant
 
@@ -99,13 +131,15 @@ requested time by at most one source GOP.
 
 The bridge qualifies Windows Media Foundation with a bounded synthetic encode
 when the torrent engine starts. A successful probe selects `h264_mf` for lower
-interactive SDR HEVC conversion latency. HDR conversion retains
-`libopenh264`, whose software-frame input is compatible with the qualified
-tone-map filters. Missing media components, unsupported platforms, probe
-errors, and probe timeouts also retain that bundled fallback. Playback allows
-a five-second input burst before returning to its 1.1x rate limit, providing
-an initial playable fragment without permitting the bridge to race through the
-complete source.
+interactive SDR HEVC conversion latency. HDR has a separate bounded Vulkan
+qualification that exercises 10-bit upload, libplacebo tone mapping to NV12,
+and `h264_vulkan` at an encoder-supported resolution. Successful qualification
+keeps tone mapping and encoding on one device; unsupported devices, process
+errors, and probe timeouts retain the bundled CPU fallback. The Vulkan path
+must not download GPU frames into an incompatible software pixel format.
+Playback allows a five-second input burst before returning to its 1.1x rate
+limit, providing an initial playable fragment without permitting the bridge to
+race through the complete source.
 
 The media bridge integration test uses a deterministic long-GOP video with
 E-AC-3 audio, seeks between keyframes, and compares the first advancing video
@@ -120,9 +154,12 @@ Deterministic tests lock in:
 
 - TCP/uTP listener configuration;
 - bounded newest-first metadata candidates;
-- survival of Windows UDP unreachable responses without terminating DHT or uTP;
+- survival of Windows UDP unreachable and oversized-datagram responses without
+  terminating DHT or uTP;
 - local seed-to-client piece verification and loopback streaming;
-- DHT persistence and temporary media-cache behavior.
+- DHT persistence and temporary media-cache behavior;
+- restart recovery from hash-validated cached torrent metadata without DHT or
+  trackers.
 
 The external acceptance test is intentionally ignored in ordinary CI because
 public swarm state is not deterministic. Run it explicitly:

@@ -10,7 +10,7 @@ use tracing::{debug, trace};
 use std::os::windows::io::AsRawSocket;
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{
-    SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SOCKET_ERROR, WSAIoctl,
+    SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SOCKET_ERROR, WSAEMSGSIZE, WSAIoctl,
 };
 
 use crate::{
@@ -397,8 +397,19 @@ impl MaybeDualstackSocket<tokio::net::UdpSocket> {
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let (size, addr) = self.socket.recv_from(buf).await?;
-        Ok((size, addr.try_to_ipv4()))
+        loop {
+            match self.socket.recv_from(buf).await {
+                Ok((size, addr)) => return Ok((size, addr.try_to_ipv4())),
+                #[cfg(windows)]
+                Err(error) if error.raw_os_error() == Some(WSAEMSGSIZE) => {
+                    debug!(
+                        receive.capacity = buf.len(),
+                        "discarded oversized UDP datagram"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {

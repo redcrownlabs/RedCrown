@@ -10,8 +10,7 @@ use anyhow::Context;
 use directories::ProjectDirs;
 use redcrown_catalog::{ButterCatalog, CatalogProvider, EndpointChain};
 use redcrown_core::{
-    AppSettings, BootstrapState, CatalogQuery, IpcRequest, IpcResponse, MediaItem, MediaKind,
-    SourceConfig,
+    AppSettings, BootstrapState, CatalogQuery, IpcRequest, IpcResponse, SourceConfig,
 };
 use redcrown_diagnostics::Diagnostics;
 use redcrown_library::{
@@ -26,7 +25,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 use tracing::{Instrument, Level, event};
-use url::Url;
 use uuid::Uuid;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -224,6 +222,13 @@ struct MarkSeriesWatchedParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct MarkSeriesThroughParams {
+    item: LibraryItem,
+    episodes: Vec<LibraryEpisode>,
+    selected: LibraryEpisode,
+}
+
+#[derive(Debug, Deserialize)]
 struct SetContinueWatchingHiddenParams {
     item: LibraryItem,
     hidden: bool,
@@ -400,6 +405,7 @@ fn telemetry_method(method: &str) -> &'static str {
         "library.summary" => "library.summary",
         "library.set_watched" => "library.set_watched",
         "library.mark_series_watched" => "library.mark_series_watched",
+        "library.mark_series_through" => "library.mark_series_through",
         "library.set_continue_watching_hidden" => "library.set_continue_watching_hidden",
         "migration.popcorn.discover" => "migration.popcorn.discover",
         "migration.popcorn.import" => "migration.popcorn.import",
@@ -417,7 +423,6 @@ async fn dispatch_method(
         "bootstrap" => serde_json::to_value(BootstrapState {
             protocol_version: PROTOCOL_VERSION,
             settings: state.settings.get().await,
-            featured: fixture_catalog(),
             torrent_engine_ready: state.torrent.is_some(),
         })
         .map_err(|error| BackendError::serialization(&error)),
@@ -479,6 +484,10 @@ async fn dispatch_method(
         "library.mark_series_watched" => {
             let params: MarkSeriesWatchedParams = decode_params(params)?;
             mark_series_watched(state, params).await
+        }
+        "library.mark_series_through" => {
+            let params: MarkSeriesThroughParams = decode_params(params)?;
+            mark_series_through(state, params).await
         }
         "library.set_continue_watching_hidden" => {
             let params: SetContinueWatchingHiddenParams = decode_params(params)?;
@@ -599,6 +608,20 @@ async fn mark_series_watched(
     let library = Arc::clone(&state.library);
     let summary = tokio::task::spawn_blocking(move || {
         library.mark_series_watched(&params.item, &params.episodes)
+    })
+    .await
+    .map_err(|error| BackendError::new(format!("library watched task failed: {error}")))?
+    .map_err(|error| BackendError::new(error.user_message()))?;
+    serde_json::to_value(summary).map_err(|error| BackendError::serialization(&error))
+}
+
+async fn mark_series_through(
+    state: &AppState,
+    params: MarkSeriesThroughParams,
+) -> Result<Value, BackendError> {
+    let library = Arc::clone(&state.library);
+    let summary = tokio::task::spawn_blocking(move || {
+        library.mark_series_through(&params.item, &params.episodes, params.selected)
     })
     .await
     .map_err(|error| BackendError::new(format!("library watched task failed: {error}")))?
@@ -737,46 +760,6 @@ async fn write_response(
     stdout.write_all(&serialized).await?;
     stdout.flush().await?;
     Ok(())
-}
-
-fn fixture_catalog() -> Vec<MediaItem> {
-    [
-        (
-            "big-buck-bunny",
-            "Big Buck Bunny",
-            2008,
-            "A gentle giant of a rabbit turns the tables on three woodland bullies.",
-            "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c5/Big_buck_bunny_poster_big.jpg/512px-Big_buck_bunny_poster_big.jpg",
-        ),
-        (
-            "sintel",
-            "Sintel",
-            2010,
-            "A young traveler crosses a wintry world while searching for a lost dragon.",
-            "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/Sintel_poster.jpg/512px-Sintel_poster.jpg",
-        ),
-        (
-            "tears-of-steel",
-            "Tears of Steel",
-            2012,
-            "A group of warriors and scientists gather in Amsterdam to save the future.",
-            "https://upload.wikimedia.org/wikipedia/commons/thumb/9/90/Tears_of_Steel_poster.jpg/512px-Tears_of_Steel_poster.jpg",
-        ),
-    ]
-    .into_iter()
-    .map(|(id, title, year, synopsis, poster)| MediaItem {
-        id: id.to_owned(),
-        title: title.to_owned(),
-        year: Some(year),
-        synopsis: synopsis.to_owned(),
-        poster_url: Url::parse(poster).ok(),
-        backdrop_url: None,
-        rating: None,
-        kind: MediaKind::Movie,
-        genres: Vec::new(),
-        torrents: Vec::new(),
-    })
-    .collect()
 }
 
 /// Reports a bounded backend command failure.

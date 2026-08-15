@@ -1,4 +1,9 @@
-import type { MediaTrack } from "../../shared/contract.generated";
+import type { AvailableByteRange, MediaTrack } from "../../shared/contract.generated";
+
+export type ProjectedAvailabilityRange = {
+  startPercent: number;
+  widthPercent: number;
+};
 
 export function formatPlaybackTime(seconds: number) {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
@@ -14,6 +19,25 @@ export function formatPlaybackTime(seconds: number) {
 export function mediaPercent(value: number, total: number) {
   if (!Number.isFinite(value) || !Number.isFinite(total) || total <= 0) return 0;
   return Math.min(100, Math.max(0, (value / total) * 100));
+}
+
+export function projectAvailabilityRanges(
+  ranges: AvailableByteRange[],
+  totalBytes: number,
+): ProjectedAvailabilityRange[] {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return [];
+  return ranges.flatMap((range) => {
+    if (
+      !Number.isFinite(range.start)
+      || !Number.isFinite(range.end)
+      || range.end <= range.start
+    ) return [];
+    const startPercent = mediaPercent(range.start, totalBytes);
+    const endPercent = mediaPercent(range.end, totalBytes);
+    return endPercent > startPercent
+      ? [{ startPercent, widthPercent: endPercent - startPercent }]
+      : [];
+  });
 }
 
 export function clampedSeekTime(current: number, offset: number, duration: number) {

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain, protocol, session } from "electron";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -6,12 +6,24 @@ import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  ImageCache,
+  decodeCachedImageRequest,
+  fetchValidatedImage,
+} from "./image-cache.mjs";
+
 const root = dirname(fileURLToPath(import.meta.url));
 const REQUEST_TIMEOUT_MS = 30_000;
 let mainWindow;
 let backend;
 let backendReady;
 let pending = new Map();
+let imageCache;
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: "redcrown-image",
+  privileges: { secure: true, standard: true, supportFetchAPI: true },
+}]);
 
 function backendPath() {
   if (app.isPackaged) {
@@ -133,6 +145,35 @@ function createWindow() {
   }
 }
 
+function registerImageCache() {
+  const browserSession = session.defaultSession;
+  imageCache = new ImageCache({
+    directory: join(app.getPath("userData"), "image-cache-v1"),
+    fetchImage: (url, options) => browserSession.fetch(url, options),
+  });
+  browserSession.protocol.handle("redcrown-image", async (request) => {
+    let source;
+    try {
+      source = decodeCachedImageRequest(request.url);
+      const cached = await imageCache.get(source);
+      return new Response(cached.bytes, {
+        headers: {
+          "cache-control": "no-store",
+          "content-type": cached.contentType,
+          "x-content-type-options": "nosniff",
+        },
+      });
+    } catch (error) {
+      if (!source) return new Response(null, { status: 400 });
+      console.warn("Image cache bypassed", error instanceof Error ? error.message : String(error));
+      return fetchValidatedImage(
+        (url, options) => browserSession.fetch(url, options),
+        source,
+      );
+    }
+  });
+}
+
 ipcMain.handle("redcrown:invoke", async (_event, request) => {
   if (!request || typeof request.method !== "string" || typeof request.params !== "object") {
     throw new Error("Invalid renderer request");
@@ -166,6 +207,7 @@ ipcMain.handle("redcrown:window-control", (event, action) => {
 });
 
 app.whenReady().then(async () => {
+  registerImageCache();
   await startBackend();
   createWindow();
 });
@@ -176,6 +218,7 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", () => {
   rejectPending("Application is shutting down");
+  void imageCache?.flush().catch((error) => console.warn("Image cache flush failed", error));
   backend?.stdin.end();
   setTimeout(() => backend?.kill(), 3_000).unref();
 });

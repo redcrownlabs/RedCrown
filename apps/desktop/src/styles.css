@@ -57,7 +57,13 @@
     clip-path: inset(50%);
     margin: -1px;
   }
-  .startup-shell { @apply grid h-dvh grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-surface; }
+  .startup-shell {
+    @apply relative grid h-dvh grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-surface;
+    background-image:
+      radial-gradient(circle at 50% 53%, rgb(233 69 96 / 13%), transparent 22rem),
+      linear-gradient(145deg, #090a0d, #0f1117 58%, #090a0d);
+  }
+  .startup-shell.is-leaving { animation: startup-reveal .52s cubic-bezier(.65, 0, .35, 1) both; }
   .app-shell { @apply grid h-dvh grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-surface; }
   .app-shell.player-mode { @apply grid-rows-[minmax(0,1fr)]; }
   .main-surface {
@@ -117,6 +123,26 @@
   }
   .startup-brand { @apply flex items-center gap-2 text-sm font-bold; }
   .startup-titlebar .window-controls { @apply h-12; -webkit-app-region: no-drag; }
+  .startup-stage { @apply relative grid min-h-0 place-items-center overflow-hidden; }
+  .startup-mark {
+    @apply relative z-2 h-[7.5rem] w-auto;
+    filter: drop-shadow(0 1.2rem 2.4rem rgb(233 69 96 / 30%));
+    animation: startup-mark-arrive .9s cubic-bezier(.2, .8, .2, 1) both;
+  }
+  .startup-orbit { @apply absolute size-[min(34rem,72vw)] rounded-full; }
+  .startup-orbit::before, .startup-orbit::after {
+    content: "";
+    @apply absolute inset-0 rounded-full border border-white/5;
+  }
+  .startup-orbit::after { @apply inset-[18%] border-brand/15; }
+  .startup-orbit span {
+    @apply absolute top-1/2 left-1/2 h-px origin-left bg-gradient-to-r from-brand/60 to-transparent;
+    width: 50%;
+    animation: startup-orbit 4.8s linear infinite;
+  }
+  .startup-orbit span:nth-child(2) { animation-delay: -1.6s; opacity: .58; }
+  .startup-orbit span:nth-child(3) { animation-delay: -3.2s; opacity: .32; }
+  .startup-error { @apply absolute bottom-10 max-w-[min(34rem,calc(100vw-3rem))] rounded-xl border border-red-400/35 bg-red-950/60 px-4 py-3 text-center text-sm text-red-200; }
 
   .error-banner {
     @apply fixed top-20 right-4 z-60 flex max-w-[min(32rem,calc(100vw-2rem))] items-center gap-5 rounded-xl border border-red-400/45 bg-red-950/95 px-4 py-3 shadow-2xl;
@@ -239,7 +265,9 @@
   .episode-picker-heading .branded-select { @apply h-9 rounded-lg border border-line bg-panel px-3 py-0 text-sm font-bold text-copy; }
   .episode-list { @apply grid max-h-64 grid-cols-2 gap-px overflow-y-auto bg-line; }
   .episode-list button { @apply flex min-w-0 items-center gap-3 border-0 bg-panel/95 px-4 py-3.5 text-left transition hover:bg-panel-soft; }
+  .episode-list button.watched { @apply bg-brand/8 shadow-[inset_3px_0_0_rgb(233_69_96_/_35%)]; }
   .episode-list button.active { @apply bg-brand/15 shadow-[inset_3px_0_0_var(--color-brand)]; }
+  .episode-list button.watched > strong { @apply bg-brand/20 text-brand-bright; }
   .episode-list button > strong { @apply grid size-8 shrink-0 place-items-center rounded-lg bg-black/35 text-sm text-copy; }
   .episode-list button > span { @apply grid min-w-0 gap-0.5; }
   .episode-list b { @apply overflow-hidden text-ellipsis whitespace-nowrap text-sm; }
@@ -281,6 +309,21 @@
   }
   .center-state p {
     @apply m-0 text-sm tracking-wide text-muted;
+  }
+
+  @keyframes startup-mark-arrive {
+    0% { opacity: 0; transform: translateY(1.25rem) scale(.82); }
+    58% { opacity: 1; transform: translateY(-.2rem) scale(1.025); }
+    100% { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes startup-orbit { to { transform: rotate(1turn); } }
+  @keyframes startup-reveal {
+    0% { opacity: 1; transform: scale(1); }
+    100% { opacity: 0; transform: scale(1.035); visibility: hidden; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .startup-mark, .startup-orbit span { animation: none; }
+    .startup-shell.is-leaving { animation-duration: .01ms; }
   }
   .empty-state { @apply grid min-h-[min(52dvh,100%)] place-content-center justify-items-center gap-3 text-center text-muted; }
   .redcrown-player { @apply h-full min-h-0 bg-black; }
@@ -324,8 +367,11 @@
   .player-media-error p { @apply mt-2 mb-0 text-sm text-red-100/85; }
   .player-controls { @apply absolute inset-x-0 bottom-0 z-3 translate-y-3 px-[clamp(1.1rem,3vw,2.5rem)] pb-[clamp(1rem,2.5vw,2rem)] opacity-0 transition duration-300; }
   .redcrown-player-stage.controls-visible .player-controls { @apply translate-y-0 opacity-100; }
-  .player-timeline { @apply block py-3; }
-  .player-timeline input { @apply block h-1 w-full cursor-pointer appearance-none rounded-full outline-0 transition-[height] hover:h-1.5 focus-visible:h-1.5; background: linear-gradient(to right, var(--color-brand) 0 var(--player-position), rgb(255 255 255 / 42%) var(--player-position) var(--player-buffered), rgb(255 255 255 / 16%) var(--player-buffered) 100%); }
+  .player-timeline { @apply relative block py-3; }
+  .player-download-map { @apply pointer-events-none absolute inset-x-0 top-1/2 h-1 -translate-y-1/2 overflow-hidden rounded-full bg-white/16 transition-[height]; }
+  .player-download-map i { @apply absolute inset-y-0 bg-brand/40; }
+  .player-timeline input { @apply relative z-1 block h-1 w-full cursor-pointer appearance-none rounded-full outline-0 transition-[height] hover:h-1.5 focus-visible:h-1.5; background: linear-gradient(to right, var(--color-brand) 0 var(--player-position), transparent var(--player-position) 100%), linear-gradient(to right, transparent 0 var(--player-position), rgb(255 255 255 / 42%) var(--player-position) var(--player-buffered), transparent var(--player-buffered) 100%); }
+  .player-timeline:hover .player-download-map, .player-timeline:focus-within .player-download-map { @apply h-1.5; }
   .player-timeline input::-webkit-slider-thumb { @apply size-3.5 appearance-none rounded-full border-0 bg-white opacity-0 shadow-lg transition-opacity; }
   .player-timeline:hover input::-webkit-slider-thumb, .player-timeline input:focus-visible::-webkit-slider-thumb { @apply opacity-100; }
   .player-timeline input:focus-visible { @apply outline-3 outline-offset-4 outline-brand-bright; }

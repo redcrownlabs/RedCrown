@@ -23,6 +23,10 @@ const status = {
   stage: "ready",
   downloaded_bytes: 1_000,
   total_bytes: 2_000,
+  available_ranges: [
+    { start: 0, end: 500 },
+    { start: 1_500, end: 2_000 },
+  ],
   download_mib_per_second: 1,
   connected_peers: 1,
   ticket: {
@@ -89,6 +93,16 @@ describe("RedCrownPlayer keyboard shortcuts", () => {
     act(() => container.querySelector<HTMLSpanElement>(".player-back span")?.click());
 
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("renders verified torrent regions as separate timeline segments", () => {
+    const segments = container.querySelectorAll<HTMLElement>(".player-download-map i");
+
+    expect(segments).toHaveLength(2);
+    expect(segments[0]?.style.left).toBe("0%");
+    expect(segments[0]?.style.width).toBe("25%");
+    expect(segments[1]?.style.left).toBe("75%");
+    expect(segments[1]?.style.width).toBe("25%");
   });
 
   it("coalesces repeated keyboard seeks into one stream restart", () => {

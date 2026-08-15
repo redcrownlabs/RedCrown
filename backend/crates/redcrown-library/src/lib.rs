@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-const DATABASE_SCHEMA_VERSION: i64 = 3;
+const DATABASE_SCHEMA_VERSION: i64 = 4;
 const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LIBRARY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 128 * 1024 * 1024;
@@ -127,6 +127,8 @@ pub struct WatchedSeries {
     pub latest_episode: u32,
     /// Most recent watched timestamp in Unix milliseconds.
     pub watched_at_ms: Option<i64>,
+    /// Most recent explicit request to keep this series in Continue Watching.
+    pub continue_watching_at_ms: Option<i64>,
     /// Exact regular episodes currently marked watched.
     pub episodes: Vec<LibraryEpisode>,
 }
@@ -250,7 +252,7 @@ impl Library {
             LibraryMediaKind::Movie => set_movie_watched(&transaction, item, watched)?,
             LibraryMediaKind::Series => {
                 if watched {
-                    set_continue_watching_hidden(&transaction, item, false)?;
+                    engage_continue_watching(&transaction, item)?;
                 }
                 set_series_watched(&transaction, item, episodes, watched)?;
             }
@@ -286,8 +288,55 @@ impl Library {
         let transaction = connection
             .transaction()
             .map_err(|error| LibraryError::from_sql(&error))?;
-        set_continue_watching_hidden(&transaction, item, false)?;
+        engage_continue_watching(&transaction, item)?;
         set_series_watched(&transaction, item, episodes, true)?;
+        transaction
+            .commit()
+            .map_err(|error| LibraryError::from_sql(&error))?;
+        query_summary(&connection)
+    }
+
+    /// Marks every regular episode through `selected` as watched.
+    ///
+    /// The complete current `episodes` snapshot is validated before the prefix is
+    /// written in one transaction. Existing watched episodes after `selected` are
+    /// preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the item is not a series, the snapshot is invalid,
+    /// `selected` is absent from it, or storage fails.
+    pub fn mark_series_through(
+        &self,
+        item: &LibraryItem,
+        episodes: &[LibraryEpisode],
+        selected: LibraryEpisode,
+    ) -> Result<LibrarySummary, LibraryError> {
+        validate_library_item(item)?;
+        if item.kind != LibraryMediaKind::Series {
+            return Err(LibraryError::new(
+                "marking episodes through a selection requires a series",
+            ));
+        }
+        validate_episode_snapshot(episodes)?;
+        if !episodes.contains(&selected) {
+            return Err(LibraryError::new(
+                "selected episode is absent from the current series snapshot",
+            ));
+        }
+        let prefix: Vec<_> = episodes
+            .iter()
+            .copied()
+            .filter(|episode| {
+                (episode.season, episode.episode) <= (selected.season, selected.episode)
+            })
+            .collect();
+        let mut connection = self.connection.lock().map_err(LibraryError::poisoned)?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| LibraryError::from_sql(&error))?;
+        engage_continue_watching(&transaction, item)?;
+        set_series_watched(&transaction, item, &prefix, true)?;
         transaction
             .commit()
             .map_err(|error| LibraryError::from_sql(&error))?;
@@ -513,6 +562,7 @@ fn migrate(connection: &Connection) -> Result<(), LibraryError> {
                  watched INTEGER NOT NULL DEFAULT 0 CHECK (watched IN (0, 1)),
                  continue_watching_hidden INTEGER NOT NULL DEFAULT 0
                      CHECK (continue_watching_hidden IN (0, 1)),
+                 continue_watching_at_ms INTEGER,
                  watched_at_ms INTEGER,
                  progress_seconds INTEGER,
                  imported_from TEXT NOT NULL,
@@ -548,6 +598,23 @@ fn migrate(connection: &Connection) -> Result<(), LibraryError> {
                  ALTER TABLE media_state ADD COLUMN continue_watching_hidden INTEGER NOT NULL
                      DEFAULT 0 CHECK (continue_watching_hidden IN (0, 1));
                  INSERT OR IGNORE INTO schema_migrations(version) VALUES (3);
+                 COMMIT;",
+            )
+            .map_err(|error| LibraryError::from_sql(&error))?;
+    }
+    if column_exists(connection, "media_state", "continue_watching_at_ms")? {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES (4)",
+                [],
+            )
+            .map_err(|error| LibraryError::from_sql(&error))?;
+    } else {
+        connection
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE media_state ADD COLUMN continue_watching_at_ms INTEGER;
+                 INSERT OR IGNORE INTO schema_migrations(version) VALUES (4);
                  COMMIT;",
             )
             .map_err(|error| LibraryError::from_sql(&error))?;
@@ -791,6 +858,11 @@ fn set_continue_watching_hidden(
                  year = COALESCE(excluded.year, media_state.year),
                  poster_url = COALESCE(excluded.poster_url, media_state.poster_url),
                  continue_watching_hidden = excluded.continue_watching_hidden,
+                 continue_watching_at_ms = CASE
+                     WHEN excluded.continue_watching_hidden = 0
+                         THEN CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                     ELSE media_state.continue_watching_at_ms
+                 END,
                  updated_at = CURRENT_TIMESTAMP",
             params![
                 media_state_key(LibraryMediaKind::Series, &external_id),
@@ -799,6 +871,39 @@ fn set_continue_watching_hidden(
                 item.year,
                 item.poster_url,
                 hidden,
+            ],
+        )
+        .map_err(|error| LibraryError::from_sql(&error))?;
+    Ok(())
+}
+
+fn engage_continue_watching(
+    transaction: &Transaction<'_>,
+    item: &LibraryItem,
+) -> Result<(), LibraryError> {
+    let external_id = canonical_external_id(&item.external_id);
+    transaction
+        .execute(
+            "INSERT INTO media_state (
+                 state_key, external_id, media_kind, title, year, poster_url,
+                 continue_watching_hidden, continue_watching_at_ms, imported_from
+             ) VALUES (
+                 ?1, ?2, 'series', ?3, ?4, ?5, 0,
+                 CAST(strftime('%s', 'now') AS INTEGER) * 1000, 'redcrown'
+             )
+             ON CONFLICT(state_key) DO UPDATE SET
+                 title = COALESCE(excluded.title, media_state.title),
+                 year = COALESCE(excluded.year, media_state.year),
+                 poster_url = COALESCE(excluded.poster_url, media_state.poster_url),
+                 continue_watching_hidden = 0,
+                 continue_watching_at_ms = excluded.continue_watching_at_ms,
+                 updated_at = CURRENT_TIMESTAMP",
+            params![
+                media_state_key(LibraryMediaKind::Series, &external_id),
+                external_id,
+                item.title,
+                item.year,
+                item.poster_url,
             ],
         )
         .map_err(|error| LibraryError::from_sql(&error))?;
@@ -856,11 +961,19 @@ fn query_hidden_continue_series(connection: &Connection) -> Result<Vec<String>, 
 fn query_watched_series(connection: &Connection) -> Result<Vec<WatchedSeries>, LibraryError> {
     let mut statement = connection
         .prepare(
-            "SELECT parent_external_id, title, year, poster_url, season, episode, watched_at_ms
-             FROM media_state
-             WHERE watched = 1 AND media_kind = 'episode'
-               AND parent_external_id IS NOT NULL AND season > 0 AND episode > 0
-             ORDER BY parent_external_id COLLATE NOCASE, season, episode",
+            "SELECT episode.parent_external_id, episode.title, episode.year,
+                    episode.poster_url, episode.season, episode.episode,
+                    episode.watched_at_ms,
+                    (SELECT MAX(series.continue_watching_at_ms)
+                     FROM media_state AS series
+                     WHERE series.media_kind = 'series'
+                       AND series.external_id = episode.parent_external_id COLLATE NOCASE)
+             FROM media_state AS episode
+             WHERE episode.watched = 1 AND episode.media_kind = 'episode'
+               AND episode.parent_external_id IS NOT NULL
+               AND episode.season > 0 AND episode.episode > 0
+             ORDER BY episode.parent_external_id COLLATE NOCASE,
+                      episode.season, episode.episode",
         )
         .map_err(|error| LibraryError::from_sql(&error))?;
     let rows = statement
@@ -873,13 +986,22 @@ fn query_watched_series(connection: &Connection) -> Result<Vec<WatchedSeries>, L
                 row.get::<_, u32>(4)?,
                 row.get::<_, u32>(5)?,
                 row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
             ))
         })
         .map_err(|error| LibraryError::from_sql(&error))?;
     let mut grouped: HashMap<String, WatchedSeries> = HashMap::new();
     for row in rows {
-        let (external_id, title, year, poster_url, season, episode, watched_at_ms) =
-            row.map_err(|error| LibraryError::from_sql(&error))?;
+        let (
+            external_id,
+            title,
+            year,
+            poster_url,
+            season,
+            episode,
+            watched_at_ms,
+            continue_watching_at_ms,
+        ) = row.map_err(|error| LibraryError::from_sql(&error))?;
         let key = canonical_external_id(&external_id);
         let entry = grouped.entry(key.clone()).or_insert_with(|| WatchedSeries {
             external_id: key,
@@ -889,6 +1011,7 @@ fn query_watched_series(connection: &Connection) -> Result<Vec<WatchedSeries>, L
             latest_season: season,
             latest_episode: episode,
             watched_at_ms: None,
+            continue_watching_at_ms,
             episodes: Vec::new(),
         });
         entry.title = title.or(entry.title.take());
@@ -899,6 +1022,8 @@ fn query_watched_series(connection: &Connection) -> Result<Vec<WatchedSeries>, L
             entry.latest_episode = episode;
         }
         entry.watched_at_ms = newest_timestamp(entry.watched_at_ms, watched_at_ms);
+        entry.continue_watching_at_ms =
+            newest_timestamp(entry.continue_watching_at_ms, continue_watching_at_ms);
         let episode = LibraryEpisode { season, episode };
         if !entry.episodes.contains(&episode) {
             entry.episodes.push(episode);
@@ -1612,6 +1737,10 @@ mod tests {
             Some("Example Show")
         );
         assert_eq!(second.library.watched_series[0].latest_episode, 2);
+        assert_eq!(
+            second.library.watched_series[0].continue_watching_at_ms, None,
+            "imported watched history must not imply current continuation intent"
+        );
     }
 
     #[test]
@@ -1658,6 +1787,7 @@ mod tests {
         assert_eq!(watched.watched_series[0].latest_season, 2);
         assert_eq!(watched.watched_series[0].latest_episode, 1);
         assert_eq!(watched.watched_series[0].episodes, vec![first, selected]);
+        assert!(watched.watched_series[0].continue_watching_at_ms.is_some());
 
         let unwatched = library
             .set_watched(&series, &[selected], false)
@@ -1728,6 +1858,74 @@ mod tests {
             .expect("mark known series snapshot");
         assert_eq!(watched.watched_episode_count, 2);
         assert_eq!(watched.watched_series[0].episodes, episodes);
+    }
+
+    #[test]
+    fn mark_series_through_fills_the_prefix_and_preserves_later_history() {
+        let directory = tempdir().expect("directory");
+        let library = Library::open(directory.path().join("library.sqlite3")).expect("library");
+        let series = LibraryItem {
+            external_id: "TT-SERIES".to_owned(),
+            kind: LibraryMediaKind::Series,
+            title: Some("Series".to_owned()),
+            year: None,
+            poster_url: None,
+        };
+        let episodes = [
+            LibraryEpisode {
+                season: 1,
+                episode: 1,
+            },
+            LibraryEpisode {
+                season: 1,
+                episode: 2,
+            },
+            LibraryEpisode {
+                season: 2,
+                episode: 1,
+            },
+            LibraryEpisode {
+                season: 2,
+                episode: 2,
+            },
+        ];
+        library
+            .set_watched(&series, &episodes[3..], true)
+            .expect("watch a later episode");
+
+        let watched = library
+            .mark_series_through(&series, &episodes, episodes[2])
+            .expect("mark through selected episode");
+
+        assert_eq!(watched.watched_series[0].episodes, episodes);
+        assert_eq!(watched.watched_episode_count, 4);
+    }
+
+    #[test]
+    fn mark_series_through_rejects_a_selection_outside_the_snapshot() {
+        let directory = tempdir().expect("directory");
+        let library = Library::open(directory.path().join("library.sqlite3")).expect("library");
+        let series = LibraryItem {
+            external_id: "TT-SERIES".to_owned(),
+            kind: LibraryMediaKind::Series,
+            title: None,
+            year: None,
+            poster_url: None,
+        };
+
+        let result = library.mark_series_through(
+            &series,
+            &[LibraryEpisode {
+                season: 1,
+                episode: 1,
+            }],
+            LibraryEpisode {
+                season: 1,
+                episode: 2,
+            },
+        );
+
+        assert!(result.is_err());
     }
 
     #[test]

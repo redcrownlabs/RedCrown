@@ -23,7 +23,7 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, DhtSessionConfig, ListOnlyResponse,
-    ListenerMode, ListenerOptions, PeerConnectionOptions, Session, SessionOptions,
+    ListenerMode, ListenerOptions, Magnet, PeerConnectionOptions, Session, SessionOptions,
     TorrentStatsState,
 };
 use redcrown_core::{StreamCachePolicy, TrackerListConfig};
@@ -85,12 +85,20 @@ const MAX_H264_TRANSCODE_BITRATE: u64 = 40_000_000;
 const H264_TRANSCODE_GOP_FRAMES: &str = "60";
 /// A short unthrottled prefix gets playable fragments to Chromium after a seek.
 const MEDIA_INITIAL_BURST_SECONDS: &str = "5";
+/// Transcoded streams need enough lead time to absorb short encoder stalls.
+const TRANSCODE_INITIAL_BURST_SECONDS: &str = "15";
+/// Compatible copies stay close to real time to avoid unnecessary torrent reads.
+const COPY_READ_RATE: &str = "1.1";
+/// Qualified hardware conversion builds a useful playback reserve.
+const TRANSCODE_READ_RATE: &str = "1.5";
 /// Media Foundation quality 75 balances interactive latency and visible fidelity.
 const MEDIA_FOUNDATION_QUALITY: &str = "75";
 /// PQ HDR is normalized and tone-mapped into Chromium-compatible BT.709 SDR.
 const PQ_TO_SDR_FILTER: &str = "zscale=primariesin=bt2020:transferin=smpte2084:matrixin=bt2020nc:rangein=limited:transfer=linear:npl=100,format=gbrpf32le,tonemap=mobius:desat=0,zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=limited,format=yuv420p";
 /// HLG HDR uses the same output policy with its distinct source transfer function.
 const HLG_TO_SDR_FILTER: &str = "zscale=primariesin=bt2020:transferin=arib-std-b67:matrixin=bt2020nc:rangein=limited:transfer=linear:npl=100,format=gbrpf32le,tonemap=mobius:desat=0,zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=limited,format=yuv420p";
+/// Vulkan tone mapping keeps NV12 frames on the selected device for H.264 encoding.
+const VULKAN_HDR_TO_SDR_FILTER: &str = "hwupload,libplacebo=format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
 
 /// Identifies the pinned media executables used by playback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +211,8 @@ pub struct PlaybackStatus {
     pub downloaded_bytes: u64,
     /// Selected media file length when metadata is available.
     pub total_bytes: u64,
+    /// Verified byte ranges within the selected media file.
+    pub available_ranges: Vec<AvailableByteRange>,
     /// Current binary mebibytes downloaded per second.
     pub download_mib_per_second: f64,
     /// Number of currently connected peers.
@@ -211,6 +221,15 @@ pub struct PlaybackStatus {
     pub ticket: Option<PlaybackTicket>,
     /// Bounded failure message for the renderer.
     pub error: Option<String>,
+}
+
+/// Describes one verified, half-open byte range in the selected media file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AvailableByteRange {
+    /// Inclusive byte offset relative to the selected file.
+    pub start: u64,
+    /// Exclusive byte offset relative to the selected file.
+    pub end: u64,
 }
 
 /// Summarizes peer discovery and connection state.
@@ -303,6 +322,7 @@ struct StreamState {
     token: String,
     ffmpeg: PathBuf,
     h264_encoder: H264Encoder,
+    hdr_pipeline: HdrPipeline,
     manifests: Arc<RwLock<HashMap<(usize, usize), MediaManifest>>>,
 }
 
@@ -334,6 +354,7 @@ enum HdrTransfer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum H264Encoder {
     MediaFoundation,
+    Vulkan,
     OpenH264,
 }
 
@@ -341,9 +362,16 @@ impl H264Encoder {
     fn name(self) -> &'static str {
         match self {
             Self::MediaFoundation => "h264_mf",
+            Self::Vulkan => "h264_vulkan",
             Self::OpenH264 => "libopenh264",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HdrPipeline {
+    Cpu,
+    Vulkan,
 }
 
 /// Owns the torrent session and loopback stream endpoint.
@@ -427,11 +455,13 @@ impl TorrentEngine {
         let stream_token = Uuid::new_v4().simple().to_string();
         let media_manifests = Arc::new(RwLock::new(HashMap::new()));
         let h264_encoder = select_h264_encoder(&media_tools.ffmpeg).await;
+        let hdr_pipeline = select_hdr_pipeline(&media_tools.ffmpeg).await;
         let state = Arc::new(StreamState {
             api: Api::new(api.session().clone(), None),
             token: stream_token.clone(),
             ffmpeg: media_tools.ffmpeg.clone(),
             h264_encoder,
+            hdr_pipeline,
             manifests: Arc::clone(&media_manifests),
         });
         let router = Router::new()
@@ -547,6 +577,7 @@ impl TorrentEngine {
             stage: PlaybackStage::ResolvingMetadata,
             downloaded_bytes: 0,
             total_bytes: 0,
+            available_ranges: Vec::new(),
             download_mib_per_second: 0.0,
             connected_peers: 0,
             ticket: None,
@@ -582,6 +613,7 @@ impl TorrentEngine {
                 stage: snapshot.stage,
                 downloaded_bytes: 0,
                 total_bytes: 0,
+                available_ranges: Vec::new(),
                 download_mib_per_second: 0.0,
                 connected_peers: 0,
                 ticket: None,
@@ -599,6 +631,35 @@ impl TorrentEngine {
             .copied()
             .unwrap_or_default()
             .min(ticket.file_length);
+        let available_pieces = self
+            .api
+            .api_dump_haves(TorrentIdOrHash::Id(ticket.torrent_id))
+            .ok()
+            .map(|(pieces, _)| pieces);
+        let geometry = handle
+            .with_metadata(|metadata| {
+                metadata.file_infos.get(ticket.file_id).map(|file| {
+                    (
+                        u64::from(metadata.lengths().default_piece_length()),
+                        metadata.lengths().total_length(),
+                        file.offset_in_torrent,
+                    )
+                })
+            })
+            .ok()
+            .flatten();
+        let available_ranges = match (available_pieces.as_ref(), geometry) {
+            (Some(pieces), Some((piece_length, torrent_length, file_offset))) => {
+                file_availability_ranges(
+                    pieces.iter_ones(),
+                    piece_length,
+                    torrent_length,
+                    file_offset,
+                    ticket.file_length,
+                )
+            }
+            _ => Vec::new(),
+        };
         let (download_mib_per_second, connected_peers) = stats.live.map_or((0.0, 0), |live| {
             (live.download_speed.mbps, live.snapshot.peer_stats.live)
         });
@@ -611,6 +672,7 @@ impl TorrentEngine {
             },
             downloaded_bytes,
             total_bytes: ticket.file_length,
+            available_ranges,
             download_mib_per_second,
             connected_peers,
             ticket: Some(ticket),
@@ -838,6 +900,19 @@ impl TorrentEngine {
             .acquire(cache_key.clone())
             .await
             .map_err(|error| TorrentError::new(error.user_message()))?;
+        if let Err(error) = self
+            .cache
+            .store_metainfo(&cache_key, &listed.torrent_bytes)
+            .await
+        {
+            event!(
+                name: "torrent.metadata.cache.write_failed",
+                Level::WARN,
+                torrent.info_hash = cache_key.as_str(),
+                error.message = error.user_message(),
+                "torrent metadata will require network discovery after restart"
+            );
+        }
         let torrent_id = match self
             .add_selected_torrent(listed, &selected, &cache_key, trackers)
             .await
@@ -1004,6 +1079,52 @@ impl TorrentEngine {
     }
 
     async fn resolve_metadata(&self, source: &str) -> Result<ListOnlyResponse, TorrentError> {
+        if let Some(cache_key) = cache_key_from_source(source) {
+            let candidates = match self.cache.load_metainfo_candidates(&cache_key).await {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    event!(
+                        name: "torrent.metadata.cache.read_failed",
+                        Level::WARN,
+                        torrent.info_hash = cache_key.as_str(),
+                        error.message = error.user_message(),
+                        "torrent metadata cache could not be read; using network discovery"
+                    );
+                    Vec::new()
+                }
+            };
+            for bytes in candidates {
+                match self.list_cached_metainfo(bytes).await {
+                    Ok(listed) if listed.info_hash.as_string() == cache_key.as_str() => {
+                        event!(
+                            name: "torrent.metadata.cache.hit",
+                            Level::INFO,
+                            torrent.info_hash = cache_key.as_str(),
+                            "restored torrent metadata from temporary cache"
+                        );
+                        return Ok(listed);
+                    }
+                    Ok(_) => {
+                        event!(
+                            name: "torrent.metadata.cache.mismatch",
+                            Level::WARN,
+                            torrent.info_hash = cache_key.as_str(),
+                            "ignored cached torrent metadata with a mismatched info hash"
+                        );
+                    }
+                    Err(error) => {
+                        event!(
+                            name: "torrent.metadata.cache.invalid",
+                            Level::WARN,
+                            torrent.info_hash = cache_key.as_str(),
+                            error.message = error.user_message(),
+                            "ignored invalid cached torrent metadata"
+                        );
+                    }
+                }
+            }
+        }
+
         let supplemental = self.tracker_list.trackers_for(source).await;
         let trackers = (!supplemental.is_empty()).then(|| supplemental.iter().cloned().collect());
         let response = self
@@ -1028,6 +1149,29 @@ impl TorrentEngine {
             AddTorrentResponse::ListOnly(listed) => Ok(listed),
             AddTorrentResponse::Added(_, _) | AddTorrentResponse::AlreadyManaged(_, _) => Err(
                 TorrentError::new("torrent metadata request returned an unexpected state"),
+            ),
+        }
+    }
+
+    async fn list_cached_metainfo(&self, bytes: Vec<u8>) -> Result<ListOnlyResponse, TorrentError> {
+        let response = self
+            .api
+            .session()
+            .add_torrent(
+                AddTorrent::from_bytes(bytes),
+                Some(AddTorrentOptions {
+                    list_only: true,
+                    ..AddTorrentOptions::default()
+                }),
+            )
+            .await
+            .map_err(|error| {
+                TorrentError::new(format!("failed to read cached torrent metadata: {error}"))
+            })?;
+        match response {
+            AddTorrentResponse::ListOnly(listed) => Ok(listed),
+            AddTorrentResponse::Added(_, _) | AddTorrentResponse::AlreadyManaged(_, _) => Err(
+                TorrentError::new("cached metadata request returned an unexpected state"),
             ),
         }
     }
@@ -1159,6 +1303,11 @@ fn session_options(cache_root: &FsPath, peer_listen_addr: SocketAddr) -> Session
             ..ListenerOptions::default()
         }),
         dht: Some(DhtSessionConfig {
+            // Preserve the routing table, but never require the previously
+            // assigned UDP port. Windows can reserve dynamic port ranges after
+            // shutdown (notably for Hyper-V), making that persisted port
+            // impossible to bind and disabling the complete torrent engine.
+            port: Some(0),
             persistence: Some(DhtPersistenceConfig {
                 config_filename: Some(cache_root.join(DHT_STATE_FILENAME)),
                 ..DhtPersistenceConfig::default()
@@ -1174,6 +1323,11 @@ fn session_options(cache_root: &FsPath, peer_listen_addr: SocketAddr) -> Session
         persistence: None,
         ..SessionOptions::default()
     }
+}
+
+fn cache_key_from_source(source: &str) -> Option<CacheKey> {
+    let info_hash = Magnet::parse(source.trim()).ok()?.as_id20()?;
+    CacheKey::parse(info_hash.as_string()).ok()
 }
 
 impl Drop for TorrentEngine {
@@ -1260,6 +1414,45 @@ fn start_buffer_target(file_length: u64) -> u64 {
     adaptive
         .clamp(MIN_START_BUFFER_BYTES, MAX_START_BUFFER_BYTES)
         .min(file_length)
+}
+
+fn file_availability_ranges(
+    available_piece_ids: impl Iterator<Item = usize>,
+    piece_length: u64,
+    torrent_length: u64,
+    file_offset: u64,
+    file_length: u64,
+) -> Vec<AvailableByteRange> {
+    if piece_length == 0 || file_length == 0 {
+        return Vec::new();
+    }
+    let file_end = file_offset.saturating_add(file_length).min(torrent_length);
+    let mut ranges: Vec<AvailableByteRange> = Vec::new();
+    for piece_id in available_piece_ids {
+        let piece_id = u64::try_from(piece_id).unwrap_or(u64::MAX);
+        let piece_start = piece_id.saturating_mul(piece_length);
+        if piece_start >= file_end {
+            break;
+        }
+        let piece_end = piece_start.saturating_add(piece_length).min(torrent_length);
+        let overlap_start = piece_start.max(file_offset);
+        let overlap_end = piece_end.min(file_end);
+        if overlap_start >= overlap_end {
+            continue;
+        }
+        let next = AvailableByteRange {
+            start: overlap_start - file_offset,
+            end: overlap_end - file_offset,
+        };
+        if let Some(previous) = ranges.last_mut()
+            && next.start <= previous.end
+        {
+            previous.end = previous.end.max(next.end);
+        } else {
+            ranges.push(next);
+        }
+    }
+    ranges
 }
 
 fn magnet_link(source: &str) -> Option<String> {
@@ -1625,6 +1818,7 @@ async fn build_playback_response(
         start,
         manifest.video_bridge,
         state.h264_encoder,
+        state.hdr_pipeline,
     );
     media_process_response(&state.ffmpeg, &arguments, "video/mp4")
 }
@@ -1635,6 +1829,7 @@ fn playback_arguments(
     start: f64,
     video_bridge: VideoBridge,
     h264_encoder: H264Encoder,
+    hdr_pipeline: HdrPipeline,
 ) -> Vec<String> {
     let mut arguments = vec![
         "-nostdin".to_owned(),
@@ -1642,15 +1837,39 @@ fn playback_arguments(
         "-loglevel".to_owned(),
         "error".to_owned(),
     ];
+    let hardware_hdr = matches!(
+        (video_bridge, hdr_pipeline),
+        (
+            VideoBridge::TranscodeToH264 {
+                hdr_transfer: Some(_),
+                ..
+            },
+            HdrPipeline::Vulkan
+        )
+    );
+    if hardware_hdr {
+        arguments.extend([
+            "-init_hw_device".to_owned(),
+            "vulkan=vk:0".to_owned(),
+            "-filter_hw_device".to_owned(),
+            "vk".to_owned(),
+        ]);
+    }
     if start > 0.0 {
         arguments.push("-noaccurate_seek".to_owned());
         arguments.extend(["-ss".to_owned(), format!("{start:.3}")]);
     }
+    let (read_rate, initial_burst) = match video_bridge {
+        VideoBridge::CopyH264 => (COPY_READ_RATE, MEDIA_INITIAL_BURST_SECONDS),
+        VideoBridge::TranscodeToH264 { .. } => {
+            (TRANSCODE_READ_RATE, TRANSCODE_INITIAL_BURST_SECONDS)
+        }
+    };
     arguments.extend([
         "-readrate".to_owned(),
-        "1.1".to_owned(),
+        read_rate.to_owned(),
         "-readrate_initial_burst".to_owned(),
-        MEDIA_INITIAL_BURST_SECONDS.to_owned(),
+        initial_burst.to_owned(),
         "-i".to_owned(),
         native_url.to_owned(),
         "-map".to_owned(),
@@ -1667,18 +1886,23 @@ fn playback_arguments(
             bitrate,
             hdr_transfer,
         } => {
-            let encoder = if hdr_transfer.is_some() {
-                H264Encoder::OpenH264
-            } else {
-                h264_encoder
+            let encoder = match (hdr_transfer, hdr_pipeline) {
+                (Some(_), HdrPipeline::Vulkan) => H264Encoder::Vulkan,
+                (Some(_), HdrPipeline::Cpu) => H264Encoder::OpenH264,
+                (None, _) => h264_encoder,
             };
             push_h264_encoder_arguments(&mut arguments, encoder, bitrate);
             if let Some(transfer) = hdr_transfer {
-                arguments.extend(["-vf".to_owned(), hdr_to_sdr_filter(transfer).to_owned()]);
+                let filter = match hdr_pipeline {
+                    HdrPipeline::Cpu => hdr_to_sdr_filter(transfer),
+                    HdrPipeline::Vulkan => VULKAN_HDR_TO_SDR_FILTER,
+                };
+                arguments.extend(["-vf".to_owned(), filter.to_owned()]);
+            }
+            if encoder != H264Encoder::Vulkan {
+                arguments.extend(["-pix_fmt".to_owned(), "yuv420p".to_owned()]);
             }
             arguments.extend([
-                "-pix_fmt".to_owned(),
-                "yuv420p".to_owned(),
                 "-g".to_owned(),
                 H264_TRANSCODE_GOP_FRAMES.to_owned(),
                 "-fps_mode".to_owned(),
@@ -1717,6 +1941,14 @@ fn push_h264_encoder_arguments(arguments: &mut Vec<String>, encoder: H264Encoder
             "-scenario".to_owned(),
             "live_streaming".to_owned(),
         ]),
+        H264Encoder::Vulkan => arguments.extend([
+            "-profile:v".to_owned(),
+            "high".to_owned(),
+            "-tune".to_owned(),
+            "ll".to_owned(),
+            "-usage".to_owned(),
+            "transcode".to_owned(),
+        ]),
         H264Encoder::OpenH264 => arguments.extend([
             "-profile:v".to_owned(),
             "high".to_owned(),
@@ -1725,6 +1957,74 @@ fn push_h264_encoder_arguments(arguments: &mut Vec<String>, encoder: H264Encoder
         ]),
     }
     arguments.extend(["-b:v".to_owned(), bitrate.to_string()]);
+}
+
+async fn select_hdr_pipeline(ffmpeg: &FsPath) -> HdrPipeline {
+    if ffmpeg.as_os_str().is_empty() {
+        return HdrPipeline::Cpu;
+    }
+    let result = tokio::time::timeout(
+        MEDIA_ENCODER_PROBE_TIMEOUT,
+        Command::new(ffmpeg)
+            .args(hdr_pipeline_probe_arguments())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+    let pipeline = match result {
+        Ok(Ok(status)) if status.success() => HdrPipeline::Vulkan,
+        Ok(Ok(_) | Err(_)) | Err(_) => HdrPipeline::Cpu,
+    };
+    event!(
+        name: "media.hdr_pipeline.selected",
+        Level::INFO,
+        media.hdr_pipeline.name = match pipeline {
+            HdrPipeline::Cpu => "cpu",
+            HdrPipeline::Vulkan => "vulkan",
+        },
+        "selected HDR compatibility pipeline"
+    );
+    pipeline
+}
+
+fn hdr_pipeline_probe_arguments() -> Vec<String> {
+    let mut arguments: Vec<String> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-init_hw_device",
+        "vulkan=vk:0",
+        "-filter_hw_device",
+        "vk",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=size=640x360:rate=24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+        "-frames:v",
+        "2",
+        "-vf",
+        VULKAN_HDR_TO_SDR_FILTER,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    push_h264_encoder_arguments(
+        &mut arguments,
+        H264Encoder::Vulkan,
+        MIN_H264_TRANSCODE_BITRATE,
+    );
+    arguments.extend([
+        "-g".to_owned(),
+        H264_TRANSCODE_GOP_FRAMES.to_owned(),
+        "-f".to_owned(),
+        "null".to_owned(),
+        "-".to_owned(),
+    ]);
+    arguments
 }
 
 async fn select_h264_encoder(ffmpeg: &FsPath) -> H264Encoder {
@@ -2026,10 +2326,13 @@ mod tests {
     use axum::http::HeaderValue;
 
     use super::{
-        DHT_STATE_FILENAME, H264Encoder, HdrTransfer, ListenerMode, MAX_START_BUFFER_BYTES,
-        MEDIA_INITIAL_BURST_SECONDS, MIN_START_BUFFER_BYTES, TorrentFile, VideoBridge,
-        h264_transcode_bitrate, magnet_link, parse_probe_output, parse_range, playback_arguments,
-        select_media_file, select_video_bridge, session_options, start_buffer_target,
+        DHT_STATE_FILENAME, H264Encoder, HdrPipeline, HdrTransfer, ListenerMode,
+        MAX_START_BUFFER_BYTES, MEDIA_INITIAL_BURST_SECONDS, MIN_START_BUFFER_BYTES,
+        TRANSCODE_INITIAL_BURST_SECONDS, TorrentFile, VULKAN_HDR_TO_SDR_FILTER, VideoBridge,
+        cache_key_from_source, file_availability_ranges, h264_transcode_bitrate,
+        hdr_pipeline_probe_arguments, magnet_link, parse_probe_output, parse_range,
+        playback_arguments, select_media_file, select_video_bridge, session_options,
+        start_buffer_target,
     };
 
     #[test]
@@ -2037,6 +2340,7 @@ mod tests {
         let cache_root = Path::new("stream-cache");
         let options = session_options(cache_root, (Ipv4Addr::LOCALHOST, 0).into());
         let dht = options.dht.expect("DHT config");
+        assert_eq!(dht.port, Some(0));
         let persistence = dht.persistence.expect("DHT persistence config");
 
         assert_eq!(
@@ -2046,6 +2350,33 @@ mod tests {
         assert!(options.persistence.is_none());
         assert!(options.fastresume);
         assert_eq!(options.fastresume_root.as_deref(), Some(cache_root));
+    }
+
+    #[test]
+    fn derives_cache_identity_from_v1_magnets() {
+        let key = cache_key_from_source(
+            "magnet:?xt=urn:btih:18BADF35B4622F33E1BDBBCF8C323CE28A6DD5B9&tr=udp%3A%2F%2Ftracker.example%3A80",
+        )
+        .expect("cache key");
+
+        assert_eq!(key.as_str(), "18badf35b4622f33e1bdbbcf8c323ce28a6dd5b9");
+        assert!(cache_key_from_source("https://example.test/file.torrent").is_none());
+    }
+
+    #[test]
+    fn maps_verified_pieces_into_selected_file_ranges() {
+        let ranges = file_availability_ranges([0, 1, 3, 4].into_iter(), 100, 500, 50, 300);
+
+        assert_eq!(
+            ranges,
+            [
+                super::AvailableByteRange { start: 0, end: 150 },
+                super::AvailableByteRange {
+                    start: 250,
+                    end: 300,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -2247,6 +2578,7 @@ mod tests {
             13.5,
             VideoBridge::CopyH264,
             H264Encoder::OpenH264,
+            HdrPipeline::Cpu,
         );
         let noaccurate_seek = arguments
             .iter()
@@ -2283,6 +2615,7 @@ mod tests {
             0.0,
             VideoBridge::CopyH264,
             H264Encoder::OpenH264,
+            HdrPipeline::Cpu,
         );
 
         assert!(!arguments.iter().any(|argument| argument == "-ss"));
@@ -2304,6 +2637,7 @@ mod tests {
                 hdr_transfer: Some(HdrTransfer::Pq),
             },
             H264Encoder::OpenH264,
+            HdrPipeline::Cpu,
         );
 
         assert!(
@@ -2339,6 +2673,7 @@ mod tests {
                 hdr_transfer: None,
             },
             H264Encoder::MediaFoundation,
+            HdrPipeline::Cpu,
         );
 
         assert!(
@@ -2370,6 +2705,7 @@ mod tests {
                 hdr_transfer: Some(HdrTransfer::Hlg),
             },
             H264Encoder::MediaFoundation,
+            HdrPipeline::Cpu,
         );
 
         assert!(
@@ -2381,6 +2717,81 @@ mod tests {
             arguments
                 .windows(2)
                 .any(|pair| { pair[0] == "-vf" && pair[1].contains("transferin=arib-std-b67") })
+        );
+        assert!(!arguments.iter().any(|argument| argument == "vulkan=vk:0"));
+    }
+
+    #[test]
+    fn qualified_hdr_pipeline_keeps_tone_mapping_and_encoding_on_vulkan() {
+        let arguments = playback_arguments(
+            "http://127.0.0.1/media",
+            Some(2),
+            13.5,
+            VideoBridge::TranscodeToH264 {
+                bitrate: 12_000_000,
+                hdr_transfer: Some(HdrTransfer::Pq),
+            },
+            H264Encoder::MediaFoundation,
+            HdrPipeline::Vulkan,
+        );
+
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| { pair == ["-init_hw_device".to_owned(), "vulkan=vk:0".to_owned()] })
+        );
+        let device = arguments
+            .iter()
+            .position(|argument| argument == "-init_hw_device")
+            .expect("Vulkan device option");
+        let input = arguments
+            .iter()
+            .position(|argument| argument == "-i")
+            .expect("input option");
+        assert!(device < input);
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair == ["-c:v".to_owned(), "h264_vulkan".to_owned()])
+        );
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| { pair[0] == "-vf" && pair[1] == VULKAN_HDR_TO_SDR_FILTER })
+        );
+        assert!(arguments.windows(2).any(|pair| {
+            pair == [
+                "-readrate_initial_burst".to_owned(),
+                TRANSCODE_INITIAL_BURST_SECONDS.to_owned(),
+            ]
+        }));
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument.contains("hwdownload"))
+        );
+        assert!(!arguments.iter().any(|argument| argument == "-pix_fmt"));
+    }
+
+    #[test]
+    fn hdr_pipeline_probe_uses_valid_vulkan_encoder_geometry_and_formats() {
+        let arguments = hdr_pipeline_probe_arguments();
+
+        assert!(
+            arguments
+                .iter()
+                .any(|argument| argument.contains("size=640x360"))
+        );
+        assert!(arguments.iter().any(|argument| argument == "h264_vulkan"));
+        assert!(
+            arguments
+                .iter()
+                .any(|argument| argument.contains("format=nv12"))
+        );
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument.contains("hwdownload"))
         );
     }
 }

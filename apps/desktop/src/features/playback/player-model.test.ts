@@ -5,6 +5,7 @@ import {
   formatPlaybackTime,
   mediaPercent,
   playbackStreamUrl,
+  projectAvailabilityRanges,
   subtitleStreamUrl,
   trackDisplayDetail,
   trackDisplayLabel,
@@ -27,6 +28,17 @@ describe("player formatting and seeking", () => {
     expect(clampedSeekTime(4, -10, 100)).toBe(0);
     expect(clampedSeekTime(95, 10, 100)).toBe(100);
     expect(clampedSeekTime(25, 10, 100)).toBe(35);
+  });
+
+  it("projects discontinuous verified byte ranges onto the timeline", () => {
+    expect(projectAvailabilityRanges([
+      { start: 0, end: 250 },
+      { start: 750, end: 1_000 },
+      { start: 400, end: 400 },
+    ], 1_000)).toEqual([
+      { startPercent: 0, widthPercent: 25 },
+      { startPercent: 75, widthPercent: 25 },
+    ]);
   });
 
   it("aligns subtitle extraction with restarted playback", () => {

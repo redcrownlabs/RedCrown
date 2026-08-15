@@ -618,8 +618,6 @@ pub struct BootstrapState {
     pub protocol_version: u32,
     /// Application settings.
     pub settings: AppSettings,
-    /// Built-in lawful fixture catalog.
-    pub featured: Vec<MediaItem>,
     /// Torrent engine readiness.
     pub torrent_engine_ready: bool,
 }

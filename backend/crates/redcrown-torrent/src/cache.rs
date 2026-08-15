@@ -18,6 +18,12 @@ use uuid::Uuid;
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_SLOT_A: &str = ".redcrown-cache-a.json";
 const MANIFEST_SLOT_B: &str = ".redcrown-cache-b.json";
+const METAINFO_SLOT_A: &str = ".redcrown-metainfo-a.torrent";
+const METAINFO_SLOT_B: &str = ".redcrown-metainfo-b.torrent";
+// rqbit bounds the BEP 9 info dictionary at 32 MiB. Twice that size leaves
+// room for the bencoded torrent wrapper and trackers while preventing a
+// damaged or replaced cache file from causing an unbounded allocation.
+const MAX_METAINFO_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct StreamCache {
@@ -114,6 +120,77 @@ impl StreamCache {
 
     pub(super) async fn release(&self, key: &CacheKey) -> Result<(), CacheError> {
         self.release_at(key, SystemTime::now()).await
+    }
+
+    pub(super) async fn load_metainfo_candidates(
+        &self,
+        key: &CacheKey,
+    ) -> Result<Vec<Vec<u8>>, CacheError> {
+        let _operation = self.operations.lock().await;
+        let entry = self.root.join(key.as_str());
+        if !fs::try_exists(&entry)
+            .await
+            .map_err(|error| CacheError::new(format!("failed to inspect cache entry: {error}")))?
+        {
+            return Ok(Vec::new());
+        }
+        ensure_direct_child(&self.root, &entry).await?;
+        if load_manifest(&entry).await.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let mut candidates = Vec::with_capacity(2);
+        for slot in [entry.join(METAINFO_SLOT_A), entry.join(METAINFO_SLOT_B)] {
+            if let Some(bytes) = read_metainfo_slot(&slot).await? {
+                candidates.push(bytes);
+            }
+        }
+        Ok(candidates)
+    }
+
+    pub(super) async fn store_metainfo(
+        &self,
+        key: &CacheKey,
+        bytes: &[u8],
+    ) -> Result<(), CacheError> {
+        let byte_count = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if byte_count == 0 || byte_count > MAX_METAINFO_BYTES {
+            return Err(CacheError::new(
+                "torrent metadata exceeds the supported cache bounds",
+            ));
+        }
+
+        let _operation = self.operations.lock().await;
+        let entry = self.root.join(key.as_str());
+        ensure_direct_child(&self.root, &entry).await?;
+        if load_manifest(&entry).await.is_none() {
+            return Err(CacheError::new(
+                "refused to store torrent metadata without a cache manifest",
+            ));
+        }
+
+        let slots = [entry.join(METAINFO_SLOT_A), entry.join(METAINFO_SLOT_B)];
+        for slot in &slots {
+            if read_metainfo_slot(slot).await?.as_deref() == Some(bytes) {
+                return Ok(());
+            }
+        }
+        let target =
+            if !fs::try_exists(&slots[0]).await.map_err(|error| {
+                CacheError::new(format!("failed to inspect metadata slot: {error}"))
+            })? {
+                &slots[0]
+            } else if !fs::try_exists(&slots[1]).await.map_err(|error| {
+                CacheError::new(format!("failed to inspect metadata slot: {error}"))
+            })? {
+                &slots[1]
+            } else {
+                // Both old candidates remain available until the staged file is
+                // durable. Rotating one slot therefore cannot destroy the last
+                // recoverable candidate if the process stops during the write.
+                &slots[0]
+            };
+        commit_metainfo_slot(&entry, target, bytes).await
     }
 
     async fn release_at(&self, key: &CacheKey, now: SystemTime) -> Result<(), CacheError> {
@@ -320,6 +397,76 @@ async fn save_manifest(entry: &Path, manifest: &mut Manifest) -> Result<(), Cach
         .map_err(|error| CacheError::new(format!("failed to commit cache manifest: {error}")))
 }
 
+async fn read_metainfo_slot(path: &Path) -> Result<Option<Vec<u8>>, CacheError> {
+    let metadata = match fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CacheError::new(format!(
+                "failed to inspect cached torrent metadata: {error}"
+            )));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(CacheError::new(
+            "refused to read redirected torrent metadata",
+        ));
+    }
+    if metadata.len() == 0 || metadata.len() > MAX_METAINFO_BYTES {
+        return Ok(None);
+    }
+    fs::read(path)
+        .await
+        .map(Some)
+        .map_err(|error| CacheError::new(format!("failed to read torrent metadata: {error}")))
+}
+
+async fn commit_metainfo_slot(entry: &Path, target: &Path, bytes: &[u8]) -> Result<(), CacheError> {
+    let temporary = entry.join(format!(
+        ".redcrown-metainfo-{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    if let Err(error) = write_metainfo_temporary(&temporary, bytes).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(error);
+    }
+
+    if let Err(error) = fs::remove_file(target).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(CacheError::new(format!(
+            "failed to rotate torrent metadata: {error}"
+        )));
+    }
+    if let Err(error) = fs::rename(&temporary, target).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(CacheError::new(format!(
+            "failed to commit torrent metadata: {error}"
+        )));
+    }
+    Ok(())
+}
+
+async fn write_metainfo_temporary(path: &Path, bytes: &[u8]) -> Result<(), CacheError> {
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .await
+        .map_err(|error| CacheError::new(format!("failed to stage torrent metadata: {error}")))?;
+    file.write_all(bytes)
+        .await
+        .map_err(|error| CacheError::new(format!("failed to write torrent metadata: {error}")))?;
+    file.flush()
+        .await
+        .map_err(|error| CacheError::new(format!("failed to flush torrent metadata: {error}")))?;
+    file.sync_all()
+        .await
+        .map_err(|error| CacheError::new(format!("failed to sync torrent metadata: {error}")))?;
+    Ok(())
+}
+
 async fn directory_size(root: &Path) -> Result<u64, CacheError> {
     let mut total = 0_u64;
     let mut pending = vec![root.to_path_buf()];
@@ -446,7 +593,10 @@ mod tests {
     use tempfile::tempdir;
     use tokio::fs;
 
-    use super::{CacheKey, Candidate, Manifest, StreamCache, remove_candidate};
+    use super::{
+        CacheKey, Candidate, MAX_METAINFO_BYTES, METAINFO_SLOT_A, Manifest, StreamCache,
+        remove_candidate,
+    };
 
     const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const KEY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -458,6 +608,56 @@ mod tests {
             maximum_age_secs: 120,
             size_budget_bytes: GIB / 2,
         }
+    }
+
+    #[tokio::test]
+    async fn metainfo_survives_cache_restart_and_rotates_safely() {
+        let directory = tempdir().expect("directory");
+        let key = CacheKey::parse(KEY_A).expect("key");
+        {
+            let cache = StreamCache::open(directory.path().to_path_buf(), policy())
+                .await
+                .expect("cache");
+            cache.acquire(key.clone()).await.expect("acquire");
+            cache.store_metainfo(&key, b"first").await.expect("first");
+            cache.store_metainfo(&key, b"second").await.expect("second");
+            cache.store_metainfo(&key, b"third").await.expect("third");
+            cache.release(&key).await.expect("release");
+        }
+
+        let cache = StreamCache::open(directory.path().to_path_buf(), policy())
+            .await
+            .expect("reopen");
+        let candidates = cache
+            .load_metainfo_candidates(&key)
+            .await
+            .expect("metainfo");
+        assert_eq!(candidates, [b"third".to_vec(), b"second".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn oversized_metainfo_is_never_allocated() {
+        let directory = tempdir().expect("directory");
+        let cache = StreamCache::open(directory.path().to_path_buf(), policy())
+            .await
+            .expect("cache");
+        let key = CacheKey::parse(KEY_A).expect("key");
+        cache.acquire(key.clone()).await.expect("acquire");
+        let oversized = fs::File::create(directory.path().join(KEY_A).join(METAINFO_SLOT_A))
+            .await
+            .expect("metainfo slot");
+        oversized
+            .set_len(MAX_METAINFO_BYTES + 1)
+            .await
+            .expect("sparse size");
+
+        assert!(
+            cache
+                .load_metainfo_candidates(&key)
+                .await
+                .expect("bounded load")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

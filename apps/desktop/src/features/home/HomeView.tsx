@@ -2,6 +2,7 @@ import type { LibraryEpisode, MediaItem, MediaKind } from "../../shared/contract
 import { HorizontalCarousel } from "../../shared/ui/HorizontalCarousel";
 import { Icon } from "../../shared/ui/Icon";
 import { PosterImage } from "../../shared/ui/PosterImage";
+import { cachedImageUrl } from "../../shared/image-cache";
 import { kindLabel } from "../catalog/catalog-utils";
 import { continuationLabel } from "./home-model";
 import { actionItemFromMedia, type MediaContextRequest } from "../library/media-actions";
@@ -16,14 +17,12 @@ export type HomeSection = {
 
 export function HomeView({
   sections,
-  fallback,
   busy,
   onOpen,
   onBrowse,
   onContext,
 }: {
   sections: HomeSection[];
-  fallback: MediaItem[];
   busy: boolean;
   onOpen: (item: MediaItem, episode?: LibraryEpisode) => void;
   onBrowse: (kind: MediaKind) => void;
@@ -32,14 +31,15 @@ export function HomeView({
   const discoveryItems = sections.find((section) => section.browsable !== false)?.items ?? [];
   const hero =
     discoveryItems.find((item) => item.torrents.length > 0) ??
-    discoveryItems[0] ??
-    fallback[0];
+    discoveryItems[0];
   return (
     <div className="home-view">
       {hero && (
         <section
           className="feature-hero"
-          style={hero.backdrop_url ? { backgroundImage: `url("${hero.backdrop_url}")` } : undefined}
+          style={hero.backdrop_url
+            ? { backgroundImage: `url("${cachedImageUrl(hero.backdrop_url)}")` }
+            : undefined}
           aria-labelledby="feature-title"
           onContextMenu={(event) => {
             event.preventDefault();

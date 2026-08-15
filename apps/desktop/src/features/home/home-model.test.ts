@@ -5,7 +5,7 @@ import {
   continueWatchingCandidates,
   continuationLabel,
   episodeIsWatched,
-  nextUnwatchedEpisode,
+  nextEpisodeAfterFrontier,
   regularEpisodeSnapshot,
   seriesIsCaughtUp,
   visibleHomeItems,
@@ -45,6 +45,7 @@ const history = (overrides: Partial<WatchedSeries> = {}): WatchedSeries => ({
   title: "Series",
   latest_season: 1,
   latest_episode: 2,
+  continue_watching_at_ms: 1_786_000_000_000,
   episodes: [{ season: 1, episode: 1 }, { season: 1, episode: 2 }],
   ...overrides,
 });
@@ -62,16 +63,36 @@ describe("continue watching", () => {
     expect(continueWatchingCandidates([], [history()], [], [" TT-SERIES "])).toEqual([]);
   });
 
+  it("keeps imported watched history outside Continue Watching until new activity", () => {
+    expect(continueWatchingCandidates(
+      [media("tt-series", "series")],
+      [history({ continue_watching_at_ms: undefined })],
+    )).toEqual([]);
+  });
+
   it("uses current catalog metadata and selects the first newer watchable episode", () => {
     const catalogItem = media("TT-SERIES", "series");
     const candidates = continueWatchingCandidates([catalogItem], [history()]);
-    const next = nextUnwatchedEpisode(
+    const next = nextEpisodeAfterFrontier(
       [episode(1, 1), episode(1, 2), episode(1, 3, false), episode(2, 1)],
       candidates[0].history,
     );
 
     expect(candidates[0].item).toBe(catalogItem);
     expect(next && [next.season, next.episode]).toEqual([2, 1]);
+  });
+
+  it("continues after the latest watched point instead of returning to an older gap", () => {
+    const next = nextEpisodeAfterFrontier(
+      [episode(1, 1), episode(1, 2), episode(1, 3), episode(2, 1), episode(2, 2)],
+      history({
+        latest_season: 2,
+        latest_episode: 1,
+        episodes: [{ season: 1, episode: 3 }, { season: 2, episode: 1 }],
+      }),
+    );
+
+    expect(next && [next.season, next.episode]).toEqual([2, 2]);
   });
 
   it("can restore a catalog candidate from imported metadata", () => {

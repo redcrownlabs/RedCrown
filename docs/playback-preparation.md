@@ -67,24 +67,34 @@ is bounded before logging.
 Audio selection restarts the compatibility stream at the current presentation
 time with the requested track. Seeking uses the same restart mechanism because
 a live fragmented output cannot satisfy arbitrary byte ranges. H.264 video is
-copied without generation loss. HEVC video is converted to H.264 by the bundled
-CPU OpenH264 encoder because Chromium HEVC support is not dependable across the
-supported Windows installations. Audio is converted to AAC at 192 kbit/s.
-FFmpeg input is rate-limited to a small amount above real time so conversion
-cannot race ahead and turn streaming into an accidental persistent download.
-A bounded five-second initial burst reduces first-frame and seek latency before
-that sustained limit applies.
+copied without generation loss. HEVC video is converted to H.264 because
+Chromium HEVC support is not dependable across the supported Windows
+installations. Audio is converted to AAC at 192 kbit/s.
+
+At engine startup RedCrown qualifies the complete Vulkan libplacebo HDR-to-SDR
+filter and NVIDIA NVENC output path with a generated two-frame HDR sample. The
+accelerated path is selected only when the process completes successfully; a
+missing device, driver, filter, or encoder retains the deterministic CPU
+OpenH264 path. This is a capability check rather than vendor-name detection, so
+an advertised but unusable encoder cannot silently replace the fallback.
+
+Compatible copies stay rate-limited to 1.1 times real time with a five-second
+initial burst. Transcoded streams may run at up to 1.5 times real time with a
+15-second initial burst. The larger reserve lets Chromium absorb short shader,
+decoder, or encoder stalls while retaining bounded temporary streaming rather
+than creating a persistent download.
 
 The HEVC conversion target is derived from the source video bitrate when
 FFprobe exposes it, with a 1.5x allowance for H.264's lower compression
 efficiency and a 2–40 Mbit/s safety range. Resolution-based targets from 5 to
 24 Mbit/s are used when bitrate metadata is absent. Conversion always uses
 8-bit 4:2:0 H.264 High profile for Chromium compatibility and a bounded GOP for
-responsive fragmented playback. PQ and HLG HDR transfers are normalized,
-tone-mapped with FFmpeg's deterministic Mobius filter, and emitted as BT.709
-SDR instead of being truncated into incorrect 8-bit color. The source file and
-torrent cache remain untouched; only the temporary loopback presentation
-stream is converted.
+responsive fragmented playback. PQ and HLG HDR transfers are normalized and
+emitted as BT.709 SDR instead of being truncated into incorrect 8-bit color.
+Qualified hardware uses libplacebo's Vulkan color pipeline and NVENC; the
+fallback uses FFmpeg's deterministic Mobius filter and OpenH264. The source
+file and torrent cache remain untouched; only the temporary loopback
+presentation stream is converted.
 
 Embedded subtitle selection starts a separate, rate-limited WebVTT conversion
 at the same presentation time. Chromium receives it through a native `<track>`
@@ -101,16 +111,28 @@ playback duration: BitTorrent pieces can arrive out of order. The explicit
 prefix read is therefore the readiness gate, while librqbit's per-file progress
 is used for the user-facing percentage and transfer telemetry.
 
+The player timeline exposes that out-of-order availability without claiming
+byte offsets are exact presentation timestamps. The backend clips verified
+torrent pieces to the selected media file and merges adjacent pieces into
+half-open file-relative byte ranges. The renderer projects those ranges
+linearly across the known file size as a muted download map. This projection is
+an intentionally approximate seek hint for variable-bitrate containers; it is
+not used to authorize a seek or report buffered time. Chromium's native
+`TimeRanges` remains a separate, brighter layer and is the authoritative view
+of media that the active presentation stream can play immediately. Keeping
+both layers distinct preserves useful torrent visibility without mislabeling
+downloaded bytes as exact playback duration.
+
 Polling uses one chained request at a time. A push channel could reduce status
 traffic later, but polling keeps the IPC contract simple and prevents stale or
 overlapping requests during cancellation.
 
 The compatibility bridge optimizes the common H.264 torrent path by copying
-video and explicitly qualifies HEVC through deterministic CPU conversion.
-HEVC conversion costs CPU and is necessarily lossy, but avoids hardware- and
-driver-dependent behavior. Other source video codecs remain rejected until
-their decode, encode, seek, synchronization, and packaged-runtime behavior are
-qualified deliberately.
+video and explicitly qualifies accelerated HDR conversion before using it.
+HEVC conversion remains necessarily lossy, and machines without the qualified
+GPU path can still require substantial CPU capacity at 2160p. Other source
+video codecs remain rejected until their decode, encode, seek, synchronization,
+and packaged-runtime behavior are qualified deliberately.
 
 ## Diagnostics
 

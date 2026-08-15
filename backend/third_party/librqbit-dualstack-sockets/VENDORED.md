@@ -12,18 +12,25 @@ uTP traffic routinely encounters stale or unreachable nodes, so these expected
 network responses terminated rqbit's shared receive loops and prevented
 subsequent metadata discovery or piece transfer.
 
+Windows also reports `WSAEMSGSIZE` when a received datagram does not fit the
+caller's buffer. The offending datagram has already been discarded, so this is
+a packet-level input problem rather than a socket failure. Public DHT traffic
+can contain malformed or unexpectedly large datagrams; propagating the error
+would terminate discovery for all torrents in the process.
+
 Every UDP socket disables these reports with Microsoft's `SIO_UDP_CONNRESET`
 and `SIO_UDP_NETRESET` controls before it is bound or handed to Tokio.
 Individual unreachable nodes remain ordinary unanswered requests; the shared
-DHT and uTP dispatchers stay alive. The Windows-only regression test sends to a
-closed local UDP port and then verifies that a valid datagram can still be
-received.
+DHT and uTP dispatchers stay alive. Oversized datagrams are discarded and the
+same receive call waits for the next packet. Windows-only regression tests
+cover both a closed local UDP port and an oversized datagram followed by a
+valid packet.
 
 ## Maintenance invariant
 
 Keep this fork aligned with 0.7.0 except for the documented Windows socket
-control and its test. Remove the patch after a qualified upstream release has
-equivalent behavior.
+controls, oversized-datagram receive behavior, and their tests. Remove the
+patch after a qualified upstream release has equivalent behavior.
 
 ## Tradeoff
 

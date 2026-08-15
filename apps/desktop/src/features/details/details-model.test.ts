@@ -27,6 +27,7 @@ describe("details selection", () => {
     expect(selectInitialEpisode(
       [episode(1, 1), episode(2, 3), episode(1, 2)],
       { season: 2, episode: 3 },
+      { season: 1, episode: 1 },
     )).toMatchObject({ season: 2, episode: 3 });
   });
 
@@ -35,6 +36,30 @@ describe("details selection", () => {
       [episode(1, 1, false), episode(1, 2)],
       { season: 4, episode: 1 },
     )).toMatchObject({ season: 1, episode: 2 });
+  });
+
+  it("selects the first playable episode after the watched frontier", () => {
+    expect(selectInitialEpisode(
+      [episode(2, 2), episode(1, 3), episode(2, 1), episode(1, 2)],
+      undefined,
+      { season: 1, episode: 3 },
+    )).toMatchObject({ season: 2, episode: 1 });
+  });
+
+  it("skips unavailable episodes when advancing to the next season", () => {
+    expect(selectInitialEpisode(
+      [episode(1, 1), episode(2, 1, false), episode(2, 2)],
+      undefined,
+      { season: 1, episode: 1 },
+    )).toMatchObject({ season: 2, episode: 2 });
+  });
+
+  it("keeps a caught-up series focused on its latest playable episode", () => {
+    expect(selectInitialEpisode(
+      [episode(1, 1), episode(2, 1), episode(1, 2)],
+      undefined,
+      { season: 2, episode: 1 },
+    )).toMatchObject({ season: 2, episode: 1 });
   });
 });
 

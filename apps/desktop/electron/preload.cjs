@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("redcrown", {
+  imageCache: { enabled: true },
   invoke(method, params = {}) {
     return ipcRenderer.invoke("redcrown:invoke", { method, params });
   },

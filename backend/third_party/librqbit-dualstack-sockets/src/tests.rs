@@ -36,6 +36,34 @@ async fn udp_port_unreachable_does_not_terminate_receives() {
     assert_eq!(&buffer[..length], b"ok");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn oversized_udp_datagram_does_not_terminate_receives() {
+    let socket = UdpSocket::bind_udp(
+        "127.0.0.1:0".parse().expect("valid loopback address"),
+        crate::BindOpts::default(),
+    )
+    .expect("bind receiving socket");
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    sender
+        .send_to(&[0_u8; 2_048], socket.bind_addr())
+        .expect("send oversized datagram");
+    sender
+        .send_to(b"ok", socket.bind_addr())
+        .expect("send valid datagram");
+
+    let mut buffer = [0_u8; 16];
+    let (length, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket.recv_from(&mut buffer),
+    )
+    .await
+    .expect("receive timeout")
+    .expect("UDP receive must survive an oversized datagram");
+
+    assert_eq!(&buffer[..length], b"ok");
+}
+
 use anyhow::Context;
 use std::net::Ipv4Addr;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};

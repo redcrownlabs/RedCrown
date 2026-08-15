@@ -98,7 +98,6 @@ export interface CatalogPage {
 export interface BootstrapState {
   protocol_version: number;
   settings: AppSettings;
-  featured: MediaItem[];
   torrent_engine_ready: boolean;
 }
 
@@ -135,11 +134,17 @@ export interface MediaTrack {
 
 export type PlaybackStage = "resolving_metadata" | "validating_cache" | "buffering" | "ready" | "failed";
 
+export interface AvailableByteRange {
+  start: number;
+  end: number;
+}
+
 export interface PlaybackStatus {
   preparation_id: string;
   stage: PlaybackStage;
   downloaded_bytes: number;
   total_bytes: number;
+  available_ranges: AvailableByteRange[];
   download_mib_per_second: number;
   connected_peers: number;
   ticket?: PlaybackTicket;
@@ -206,6 +211,7 @@ export interface WatchedSeries {
   latest_season: number;
   latest_episode: number;
   watched_at_ms?: number;
+  continue_watching_at_ms?: number;
   episodes: LibraryEpisode[];
 }
 

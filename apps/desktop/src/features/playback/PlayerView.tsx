@@ -4,6 +4,7 @@ import { formatBytes, formatDownloadSpeed, playbackPercent, playbackStageLabel }
 import { invoke, messageOf } from "../../shared/ipc";
 import { Icon } from "../../shared/ui/Icon";
 import { PosterImage } from "../../shared/ui/PosterImage";
+import { cachedImageUrl } from "../../shared/image-cache";
 import { RedCrownPlayer } from "./RedCrownPlayer";
 
 export function PlayerView({
@@ -55,7 +56,9 @@ export function PlayerView({
     return (
       <section
         className="playback-scene"
-        style={item.backdrop_url ? { backgroundImage: `url("${item.backdrop_url}")` } : undefined}
+        style={item.backdrop_url
+          ? { backgroundImage: `url("${cachedImageUrl(item.backdrop_url)}")` }
+          : undefined}
       >
         <div className="playback-shade">
           <button className="playback-dismiss" onClick={onClose} type="button">

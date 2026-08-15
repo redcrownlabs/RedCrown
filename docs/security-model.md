@@ -17,6 +17,9 @@ Status: Initial accepted baseline
 - Node integration is disabled.
 - Preload exposes named commands only.
 - Child windows and external navigation are denied in the current slice.
+- Cached artwork accepts credential-free HTTPS only. Every redirect target is
+  validated before it is requested, explicit local/private addresses are
+  rejected, and redirect chains are bounded to five hops.
 - Backend IPC uses inherited pipes and bounded JSON lines.
 - API URLs accept only HTTP(S) and reject embedded credentials.
 - Remote tracker-list sources require HTTPS and reject embedded credentials;

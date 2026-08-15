@@ -12,12 +12,18 @@ import { formatBytes } from "../playback/playback-model";
 import {
   episodeIsWatched,
   movieIsWatched,
+  regularEpisodeSnapshot,
 } from "../home/home-model";
 import { invoke, messageOf } from "../../shared/ipc";
+import { cachedImageUrl } from "../../shared/image-cache";
 import { Icon } from "../../shared/ui/Icon";
 import { PosterImage } from "../../shared/ui/PosterImage";
 import { kindLabel } from "../catalog/catalog-utils";
-import { actionItemFromMedia, type MediaContextRequest } from "../library/media-actions";
+import {
+  actionItemFromMedia,
+  canonicalMediaId,
+  type MediaContextRequest,
+} from "../library/media-actions";
 import {
   availableQualities,
   qualityKey,
@@ -69,6 +75,14 @@ export function DetailsView({
   const [watchedError, setWatchedError] = useState<string>();
   const initialSeason = initialEpisode?.season;
   const initialEpisodeNumber = initialEpisode?.episode;
+  const [openingWatchedFrontier] = useState<LibraryEpisode | undefined>(() => {
+    const history = library?.watched_series.find(
+      (candidate) => canonicalMediaId(candidate.external_id) === canonicalMediaId(item.id),
+    );
+    return history
+      ? { season: history.latest_season, episode: history.latest_episode }
+      : undefined;
+  });
 
   useEffect(() => {
     if (item.kind === "movie") return;
@@ -80,7 +94,7 @@ export function DetailsView({
         const requested = initialSeason != null && initialEpisodeNumber != null
           ? { season: initialSeason, episode: initialEpisodeNumber }
           : undefined;
-        const first = selectInitialEpisode(result, requested);
+        const first = selectInitialEpisode(result, requested, openingWatchedFrontier);
         setSelectedSeason(first?.season);
         setSelectedEpisodeKey(first ? episodeKey(first) : undefined);
         const firstSource = first
@@ -101,10 +115,21 @@ export function DetailsView({
     return () => {
       active = false;
     };
-  }, [initialEpisodeNumber, initialSeason, initialSource, item.id, item.kind, preferredQuality]);
+  }, [
+    initialEpisodeNumber,
+    initialSeason,
+    initialSource,
+    item.id,
+    item.kind,
+    openingWatchedFrontier,
+    preferredQuality,
+  ]);
 
-  const seasons = [...new Set(episodes.map((episode) => episode.season))];
-  const seasonEpisodes = episodes.filter((episode) => episode.season === selectedSeason);
+  const seasons = [...new Set(episodes.map((episode) => episode.season))]
+    .sort((left, right) => left - right);
+  const seasonEpisodes = episodes
+    .filter((episode) => episode.season === selectedSeason)
+    .sort((left, right) => left.episode - right.episode);
   const selectedEpisode = episodes.find((episode) => episodeKey(episode) === selectedEpisodeKey);
   const sources = item.kind === "movie"
     ? movieSources
@@ -164,11 +189,38 @@ export function DetailsView({
     }
   }
 
+  async function markThroughSelected() {
+    if (item.kind === "movie" || !selectedEpisode) return;
+    setSavingWatched(true);
+    setWatchedError(undefined);
+    try {
+      const summary = await invoke<LibrarySummary>("library.mark_series_through", {
+        item: {
+          external_id: item.id,
+          kind: "series",
+          title: item.title,
+          year: item.year,
+          poster_url: item.poster_url,
+        },
+        episodes: regularEpisodeSnapshot(episodes),
+        selected: {
+          season: selectedEpisode.season,
+          episode: selectedEpisode.episode,
+        },
+      });
+      onLibraryChanged(summary);
+    } catch (reason) {
+      setWatchedError(messageOf(reason));
+    } finally {
+      setSavingWatched(false);
+    }
+  }
+
   return (
     <article
       className="details-view"
       style={item.backdrop_url
-        ? ({ "--details-backdrop": `url("${item.backdrop_url}")` } as CSSProperties)
+        ? ({ "--details-backdrop": `url("${cachedImageUrl(item.backdrop_url)}")` } as CSSProperties)
         : undefined}
     >
       <div className="details-shade">
@@ -245,7 +297,12 @@ export function DetailsView({
                   {seasonEpisodes.map((episode) => (
                     <button
                       key={episodeKey(episode)}
-                      className={episodeKey(episode) === selectedEpisodeKey ? "active" : ""}
+                      className={[
+                        episodeKey(episode) === selectedEpisodeKey ? "active" : "",
+                        episodeIsWatched(item, episode, library?.watched_series ?? [])
+                          ? "watched"
+                          : "",
+                      ].filter(Boolean).join(" ")}
                       aria-pressed={episodeKey(episode) === selectedEpisodeKey}
                       aria-current={episodeKey(episode) === selectedEpisodeKey ? "true" : undefined}
                       onClick={() => selectEpisode(episode)}
@@ -254,6 +311,9 @@ export function DetailsView({
                       <span>
                         <b>{episode.title || `Episode ${episode.episode}`}</b>
                         <small>
+                          {episodeIsWatched(item, episode, library?.watched_series ?? [])
+                            ? "Watched · "
+                            : ""}
                           {episode.torrents.length
                             ? `${episode.torrents.length} qualit${episode.torrents.length === 1 ? "y" : "ies"}`
                             : "No source"}
@@ -294,6 +354,15 @@ export function DetailsView({
                   ? watched ? "Watched · Undo" : "Mark as watched"
                   : watched ? "Episode watched · Undo" : "Mark episode watched"}
             </button>
+            {item.kind !== "movie" && (
+              <button
+                className="secondary-button"
+                disabled={savingWatched || !selectedEpisode}
+                onClick={() => void markThroughSelected()}
+              >
+                Mark through here watched
+              </button>
+            )}
           </div>
           {watchedError && <p className="supporting-note error-note" role="alert">{watchedError}</p>}
           {episodeStatus !== "loading" && !selectedTorrent && (

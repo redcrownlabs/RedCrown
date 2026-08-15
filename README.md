@@ -22,6 +22,7 @@ expiring stream cache rather than permanent downloads.
 - FFmpeg compatibility bridging with audio-track and subtitle selection;
 - favorites, exact movie/episode watched state, Continue Watching, and Popcorn
   Time settings/library import;
+- a bounded most-used artwork cache and branded startup transition;
 - lease-aware, expiring stream cache with size-pressure eviction;
 - torrent diagnostics and optional, explicitly redacted OpenTelemetry export.
 
@@ -88,10 +89,11 @@ no tracker of their own.
 Watched movies are hidden from Home and movie discovery by default. Change
 **Settings → Discovery → Hide watched movies** to keep them visible. Right-click
 a media card to mark a movie or currently known series as watched. Series detail
-pages retain per-episode controls, while Continue Watching offers the first
-playable regular episode not explicitly marked watched. Removing a series from
-Continue Watching does not erase its watched history and can be reversed from
-the same card context menu.
+pages retain exact per-episode controls and can mark every episode through the
+selected point. Continue Watching advances from the latest watched episode and
+opens the next playable episode and its season. Removing a series from Continue
+Watching does not erase its watched history and can be reversed from the same
+card context menu.
 
 ## Pre-release builds
 
